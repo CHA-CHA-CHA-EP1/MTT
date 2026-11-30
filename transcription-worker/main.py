@@ -38,6 +38,32 @@ def _is_qwen3(model_id: str) -> bool:
     return "Qwen3-ASR" in model_id or "qwen3-asr" in model_id.lower()
 
 
+def _load_qwen3(model_id: str) -> Any:
+    """Load Qwen3-ASR on a throwaway thread.
+
+    MLX streams are thread-local, and lazily-built arrays in the model stay bound
+    to the stream of the thread that created them. Loading on the main thread and
+    transcribing on a job thread fails with "There is no Stream(gpu, 0) in current
+    thread"; a model loaded off the main thread works from any other thread.
+    """
+    from qwen3_asr_mlx import Qwen3ASR
+
+    box: dict[str, Any] = {}
+
+    def _load() -> None:
+        try:
+            box["model"] = Qwen3ASR.from_pretrained(model_id)
+        except BaseException as e:  # re-raised on the caller's thread
+            box["error"] = e
+
+    t = threading.Thread(target=_load)
+    t.start()
+    t.join()
+    if "error" in box:
+        raise box["error"]
+    return box["model"]
+
+
 def _warmup(model_path: str) -> None:
     if _is_qwen3(model_path):
         return  # from_pretrained in init is sufficient
@@ -79,8 +105,7 @@ def main() -> None:
                 if _is_qwen3(msg.whisper_model):
                     # Warm the Qwen3 cache so the first real job doesn't pay the load.
                     if msg.whisper_model not in qwen3_cache:
-                        from qwen3_asr_mlx import Qwen3ASR
-                        qwen3_cache[msg.whisper_model] = Qwen3ASR.from_pretrained(msg.whisper_model)
+                        qwen3_cache[msg.whisper_model] = _load_qwen3(msg.whisper_model)
                 else:
                     _warmup(msg.whisper_model)
                 whisper_model_path = msg.whisper_model
@@ -106,15 +131,14 @@ def main() -> None:
 
             mp = whisper_model_path
             def run(jid: str = job_id, fp: str = file_path, ce: threading.Event = cancel_event, lg: str = lang, mp: str = mp, co: float = chunk_offset, si: int = start_idx, stream: bool = is_stream) -> None:
+                next_idx = si
+                terminal: str | None = None
                 qm = None
                 if _is_qwen3(mp):
                     qm = qwen3_cache.get(mp)
                     if qm is None:
-                        from qwen3_asr_mlx import Qwen3ASR
-                        qm = Qwen3ASR.from_pretrained(mp)
+                        qm = _load_qwen3(mp)
                         qwen3_cache[mp] = qm
-                next_idx = si
-                terminal: str | None = None
                 for out in transcribe_file(fp, jid, vad_model, mp, corrector, ce, lg, qwen3_model=qm, chunk_offset_secs=co, start_idx=si):
                     _emit(out)
                     if hasattr(out, "segments"):

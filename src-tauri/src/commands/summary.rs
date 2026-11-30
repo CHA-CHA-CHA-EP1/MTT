@@ -51,7 +51,7 @@ async fn stream_ai(
             .header("anthropic-version", "2023-06-01")
             .json(&serde_json::json!({
                 "model": config.model,
-                "max_tokens": 2048,
+                "max_tokens": 16384,
                 "stream": true,
                 "messages": messages,
             }))
@@ -61,7 +61,8 @@ async fn stream_ai(
             .bearer_auth(&config.api_key)
             .json(&serde_json::json!({
                 "model": config.model,
-                "max_tokens": 2048,
+                // No max_tokens: optional for OpenAI-compatible APIs, so reasoning
+                // models aren't cut off mid-thought (finish_reason=length).
                 "stream": true,
                 "messages": messages,
             }))
@@ -78,6 +79,10 @@ async fn stream_ai(
 
     let mut buffer = String::new();
     let mut full_text = String::new();
+    // Diagnostics for the "empty response" error below.
+    let mut saw_reasoning = false;
+    let mut api_error: Option<String> = None;
+    let mut finish_reason: Option<String> = None;
     let mut resp = resp;
 
     loop {
@@ -112,6 +117,15 @@ async fn stream_ai(
                                 break;
                             }
                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+                                if let Some(err) = json.get("error") {
+                                    api_error = Some(err.to_string());
+                                }
+                                if json.pointer("/choices/0/delta/reasoning_content").and_then(|v| v.as_str()).is_some_and(|t| !t.is_empty()) {
+                                    saw_reasoning = true;
+                                }
+                                if let Some(fr) = json.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
+                                    finish_reason = Some(fr.to_string());
+                                }
                                 if let Some(text) = extract_chunk_text(&json, &config.provider) {
                                     full_text.push_str(&text);
                                     app.emit(
@@ -126,6 +140,21 @@ async fn stream_ai(
                 }
             }
         }
+    }
+
+    // Never save/announce an empty summary: surface why instead of a blank "done" view.
+    if full_text.trim().is_empty() {
+        let mut why = String::from("AI returned an empty response.");
+        if let Some(e) = api_error {
+            why.push_str(&format!(" API error: {e}."));
+        }
+        if saw_reasoning {
+            why.push_str(" The model only produced reasoning output (max_tokens may have been used up by thinking) — try a non-reasoning model.");
+        }
+        if let Some(fr) = finish_reason {
+            why.push_str(&format!(" finish_reason={fr}."));
+        }
+        return Err(AppError::Other(why));
     }
 
     // Save to DB

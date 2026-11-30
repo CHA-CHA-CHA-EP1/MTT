@@ -1,3 +1,4 @@
+import { ResizablePanel } from "@/components/ResizablePanel";
 import { useEffect, useState } from "react";
 import { X, Wand2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
@@ -70,7 +71,7 @@ export function CorrectionPanel({ jobId, onClose, onDone }: Props) {
   };
 
   return (
-    <div className="flex h-full w-72 shrink-0 flex-col border-l bg-background">
+    <ResizablePanel storageKey="correction" defaultWidth={288}>
       <div className="flex items-center justify-between border-b px-4 py-2">
         <div className="flex items-center gap-2">
           <Wand2 className="h-4 w-4 text-muted-foreground" />
@@ -179,6 +180,6 @@ export function CorrectionPanel({ jobId, onClose, onDone }: Props) {
           </div>
         )}
       </div>
-    </div>
+    </ResizablePanel>
   );
 }

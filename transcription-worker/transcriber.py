@@ -111,7 +111,8 @@ def transcribe_file(
             chunk_duration = (b - a) / SR
 
             if qwen3_model is not None:
-                result = qwen3_model.transcribe(clip, language=language if language != "auto" else None)
+                with _mlx_lock:
+                    result = qwen3_model.transcribe(clip, language=language if language != "auto" else None)
                 text = result.text.strip()
                 suspect = _ratio(text) > 2.8 or not text
                 new_segs = [Segment(start=round(offset, 2), end=round(offset + chunk_duration, 2), text=text, suspect=suspect)] if text else []

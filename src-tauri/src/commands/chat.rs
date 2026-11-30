@@ -88,10 +88,14 @@ async fn do_chat_stream(
 
     let mut body = serde_json::json!({
         "model": config.model,
-        "max_tokens": 2048,
         "stream": true,
         "messages": api_messages,
     });
+    // Anthropic requires max_tokens; OpenAI-compatible APIs don't, and omitting it
+    // keeps reasoning models from being cut off mid-thought.
+    if config.provider == "anthropic" {
+        body["max_tokens"] = serde_json::json!(16384);
+    }
 
     let req = if config.provider == "anthropic" {
         body["system"] = serde_json::json!(system);

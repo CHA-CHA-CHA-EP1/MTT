@@ -1,3 +1,4 @@
+import { ResizablePanel } from "@/components/ResizablePanel";
 import { useEffect, useRef, useState } from "react";
 import { X, MessageSquare, Send, Square } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
@@ -91,7 +92,7 @@ export function ChatPanel({ jobId, onClose }: Props) {
   };
 
   return (
-    <div className="flex h-full w-80 shrink-0 flex-col border-l bg-background">
+    <ResizablePanel storageKey="chat" defaultWidth={320}>
       {/* Header */}
       <div className="flex items-center justify-between border-b px-4 py-2">
         <div className="flex items-center gap-2">
@@ -210,6 +211,6 @@ export function ChatPanel({ jobId, onClose }: Props) {
         </div>
         <p className="mt-1.5 text-[10px] text-muted-foreground/50">Enter to send · Shift+Enter for newline</p>
       </div>
-    </div>
+    </ResizablePanel>
   );
 }

@@ -1,3 +1,4 @@
+import { ResizablePanel } from "@/components/ResizablePanel";
 import { useEffect, useRef, useState } from "react";
 import { X, Sparkles, RotateCcw, Copy, Check, Square } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
@@ -29,6 +30,22 @@ const PROMPT_PRESETS = [
   {
     label: "Action Items",
     prompt: "Extract all action items from this meeting transcript. For each item include:\n- Task description\n- Owner (if mentioned)\n- Deadline (if mentioned)\n- Priority (if mentioned)\n\nFormat as a clear checklist. Use the same language as the transcript.",
+  },
+  {
+    label: "Bypass Review",
+    prompt: `Summarize this bypass review meeting. Each team reviewed the deck to decide if the proposal can bypass the full review. Answer directly, without long analysis, in this format:
+
+**Verdict:** Bypass OK / Not OK / Conditional (one-line reason)
+
+**Per team:** one bullet per team: name - OK / Not OK / Conditional - reason or what must change
+
+**Need to pull in:** teams or apps to discuss further, and why
+
+**Open issues:** unresolved questions and conditions
+
+**Action items:** task - owner (if mentioned)
+
+Use only what the transcript says; write "not mentioned" if unknown. Use the same language as the transcript.`,
   },
 ];
 
@@ -113,7 +130,7 @@ export function SummaryPanel({ jobId, onClose }: Props) {
   };
 
   return (
-    <div className="flex h-full w-80 shrink-0 flex-col border-l bg-background">
+    <ResizablePanel storageKey="summary" defaultWidth={320}>
       {/* Header */}
       <div className="flex items-center justify-between border-b px-4 py-2">
         <div className="flex items-center gap-2">
@@ -129,13 +146,13 @@ export function SummaryPanel({ jobId, onClose }: Props) {
       {(view === "config" || view === "generating") && (
         <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
           {/* Preset buttons */}
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             {PROMPT_PRESETS.map((p) => (
               <button
                 key={p.label}
                 onClick={() => setPrompt(p.prompt)}
                 disabled={view === "generating"}
-                className="flex-1 rounded-lg border px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
+                className="flex-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
               >
                 {p.label}
               </button>
@@ -250,6 +267,6 @@ export function SummaryPanel({ jobId, onClose }: Props) {
           </div>
         </div>
       )}
-    </div>
+    </ResizablePanel>
   );
 }

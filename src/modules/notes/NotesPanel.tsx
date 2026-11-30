@@ -4,9 +4,9 @@ import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
-import { Copy, Check } from "lucide-react";
+import { Copy, Check, Minus, Plus } from "lucide-react";
 import { getJobNotes, saveJobNotes } from "@/lib/tauri";
-import { useEditorStore } from "@/lib/editorConfig";
+import { useEditorStore, NOTES_FONT_DEFAULT, NOTES_FONT_MAX, NOTES_FONT_MIN } from "@/lib/editorConfig";
 import { useVimModeState } from "@/lib/vimModeState";
 import { cn } from "@/lib/utils";
 import { TimestampNode, TimestampContext } from "./TimestampNode";
@@ -62,6 +62,8 @@ export function NotesPanel({
   const [copied, setCopied] = useState(false);
   const [width, setWidth] = useState(DEFAULT_WIDTH);
   const vimMode = useEditorStore((s) => s.vimMode);
+  const fontSize = useEditorStore((s) => s.notesFontSize);
+  const setFontSize = useEditorStore((s) => s.setNotesFontSize);
   const isNormalMode = useVimModeState((s) => s.isNormalMode);
   const [isFocused, setIsFocused] = useState(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -116,7 +118,7 @@ export function NotesPanel({
     ],
     editorProps: {
       attributes: {
-        class: "tiptap focus:outline-none min-h-full px-5 py-4 leading-relaxed [font-family:'Sarabun',sans-serif] text-[15px]",
+        class: "tiptap focus:outline-none min-h-full px-5 py-4 leading-relaxed [font-family:'Sarabun',sans-serif]",
       },
     },
     onUpdate: ({ editor }) => {
@@ -201,6 +203,31 @@ export function NotesPanel({
             {saveState === "saved" && (
               <span className="text-[10px] text-green-500">Saved</span>
             )}
+            <div className="flex items-center rounded text-muted-foreground">
+              <button
+                onClick={() => setFontSize(fontSize - 1)}
+                disabled={fontSize <= NOTES_FONT_MIN}
+                className="rounded p-1 hover:bg-accent hover:text-foreground disabled:opacity-30"
+                title="Decrease font size"
+              >
+                <Minus className="h-3 w-3" />
+              </button>
+              <button
+                onClick={() => setFontSize(NOTES_FONT_DEFAULT)}
+                className="min-w-[2rem] rounded px-1 text-center text-[10px] tabular-nums hover:bg-accent hover:text-foreground"
+                title="Reset font size"
+              >
+                {fontSize}px
+              </button>
+              <button
+                onClick={() => setFontSize(fontSize + 1)}
+                disabled={fontSize >= NOTES_FONT_MAX}
+                className="rounded p-1 hover:bg-accent hover:text-foreground disabled:opacity-30"
+                title="Increase font size"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            </div>
             <button
               onClick={handleCopyMarkdown}
               className="flex items-center gap-1 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -213,7 +240,7 @@ export function NotesPanel({
         </div>
 
         {/* Editor */}
-        <div className="flex-1 overflow-y-auto">
+        <div className="flex-1 overflow-y-auto" style={{ fontSize }}>
           <EditorContent key={String(vimMode)} editor={editor} className="h-full" />
         </div>
       </div>
