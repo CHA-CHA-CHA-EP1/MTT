@@ -69,6 +69,10 @@ def main() -> None:
                     from silero_vad import load_silero_vad
                     vad_model = load_silero_vad()
                     corrector = Corrector()
+                if pathumma_model is None:
+                    _log("loading Pathumma-parakeet-rnnt-th-0.6b...")
+                    pathumma_model = _load_pathumma()
+                    _log("Pathumma ready")
                 _emit(ReadyMessage())
             except Exception as e:
                 _log(f"init error: {e}")
@@ -89,21 +93,15 @@ def main() -> None:
             is_stream = msg.mode == "stream"
             start_idx = job_next_idx.get(job_id, 0) if is_stream else 0
 
-            def run(jid=job_id, fp=file_path, ce=cancel_event, lg=lang, co=chunk_offset, si=start_idx, stream=is_stream) -> None:
-                nonlocal pathumma_model
+            def run(jid=job_id, fp=file_path, ce=cancel_event, lg=lang, co=chunk_offset, si=start_idx, stream=is_stream, pm=pathumma_model) -> None:
                 next_idx = si
                 terminal: str | None = None
 
-                if pathumma_model is None:
-                    _log("loading Pathumma-parakeet-rnnt-th-0.6b...")
-                    try:
-                        pathumma_model = _load_pathumma()
-                        _log("Pathumma ready")
-                    except Exception as pe:
-                        _emit(ErrorMessage(id=jid, message=f"Pathumma load failed: {pe}"))
-                        return
+                if pm is None:
+                    _emit(ErrorMessage(id=jid, message="Pathumma not loaded"))
+                    return
 
-                for out in transcribe_file(fp, jid, vad_model, pathumma_model, ce, lg, co, si):
+                for out in transcribe_file(fp, jid, vad_model, pm, ce, lg, co, si):
                     _emit(out)
                     if hasattr(out, "segments"):
                         next_idx += len(out.segments)
