@@ -76,7 +76,7 @@ pub fn run() {
                 if prod.as_ref().map(|p| p.exists()).unwrap_or(false) {
                     (prod.unwrap(), vec![])
                 } else {
-                    let python = repo_root.join("transcription-worker/.venv/bin/python");
+                    let python = repo_root.join("transcription-worker/.venv-py312/bin/python");
                     let script = repo_root.join("transcription-worker/main.py");
                     (python, vec![script.to_string_lossy().into_owned()])
                 }
