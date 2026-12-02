@@ -183,8 +183,8 @@ export function SettingsModal({ open, onClose }: Props) {
         </div>
 
         <div className="overflow-y-auto flex-1 px-6">
-        {/* Transcription Model */}
-        <div className="mb-6">
+        {/* Transcription Model — hidden when Pathumma engine is active (it has its own model) */}
+        {engine !== "pathumma" && <div className="mb-6">
           <p className="mb-3 text-xs font-medium uppercase tracking-widest text-muted-foreground">Transcription Model</p>
           <div className="space-y-1.5">
             {WHISPER_MODELS.map((m) => (
@@ -225,7 +225,7 @@ export function SettingsModal({ open, onClose }: Props) {
               <span>{initError}</span>
             </div>
           )}
-        </div>
+        </div>}
 
         {/* Transcription Mode */}
         <div className="mb-6 border-t pt-5">
