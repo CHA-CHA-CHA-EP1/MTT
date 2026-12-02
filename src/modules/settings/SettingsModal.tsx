@@ -232,20 +232,20 @@ export function SettingsModal({ open, onClose }: Props) {
           <div className="space-y-1.5">
             {([
               { id: "standard", label: "Standard", description: "Single-pass, faster" },
-              { id: "twopass", label: "Two-Pass Accurate", description: "Whisper timing + Qwen3 text — better CC sync, ~2× slower" },
-              { id: "pathumma", label: "Pathumma (Thai)", description: "Pathumma-parakeet RNNT Thai-EN + Qwen3 text — highest Thai accuracy" },
+              { id: "twopass", label: "Two-Pass", description: "Whisper + Qwen3 text, ~2× slower" },
+              { id: "pathumma", label: "Pathumma (Thai)", description: "Thai RNNT + Qwen3, highest accuracy" },
             ] as const).map((m) => (
               <button
                 key={m.id}
                 onClick={() => { setEngine(m.id); saveTranscriptionEngine(m.id); }}
                 className={cn(
-                  "flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-left transition-colors",
+                  "flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors",
                   engine === m.id ? "border-foreground/40 bg-foreground/5" : "hover:bg-accent"
                 )}
               >
-                <div>
-                  <p className="text-sm font-medium leading-tight">{m.label}</p>
-                  <p className="text-xs text-muted-foreground">{m.description}</p>
+                <div className="flex items-baseline gap-2 min-w-0">
+                  <p className="text-sm font-medium leading-tight shrink-0">{m.label}</p>
+                  <p className="text-xs text-muted-foreground truncate">{m.description}</p>
                 </div>
                 {engine === m.id && <span className="ml-3 h-2 w-2 shrink-0 rounded-full bg-foreground block" />}
               </button>
