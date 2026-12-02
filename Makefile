@@ -1,6 +1,6 @@
-PYTHON   := python3
+PYTHON   := python3.12
 WORKER   := transcription-worker
-VENV     := $(WORKER)/.venv
+VENV     := $(WORKER)/.venv-py312
 PIP      := $(VENV)/bin/pip
 PY       := $(VENV)/bin/python
 RECORDER    := screen-recorder
