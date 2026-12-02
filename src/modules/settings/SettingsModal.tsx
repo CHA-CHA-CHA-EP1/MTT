@@ -233,7 +233,7 @@ export function SettingsModal({ open, onClose }: Props) {
           <div className="space-y-1.5">
             {([
               { id: "standard", label: "Qwen3 ASR", description: "Single-pass, faster" },
-              { id: "pathumma", label: "Pathumma (Thai)", description: "Thai RNNT + Qwen3, highest accuracy" },
+              { id: "pathumma", label: "Pathumma (Thai)", description: "Thai-EN RNNT, highest Thai accuracy" },
             ] as const).map((m) => (
               <button
                 key={m.id}
