@@ -174,14 +174,15 @@ export function SettingsModal({ open, onClose }: Props) {
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
       onMouseDown={(e) => { if (e.target === overlayRef.current) onClose(); }}
     >
-      <div className="relative w-full max-w-md rounded-2xl border bg-background p-6 shadow-xl">
-        <div className="mb-5 flex items-center justify-between">
+      <div className="relative flex max-h-[90vh] w-full max-w-md flex-col rounded-2xl border bg-background shadow-xl">
+        <div className="mb-5 flex shrink-0 items-center justify-between px-6 pt-6">
           <h2 className="text-base font-semibold">Settings</h2>
           <button onClick={onClose} className="rounded p-1 text-muted-foreground hover:text-foreground">
             <X className="h-4 w-4" />
           </button>
         </div>
 
+        <div className="overflow-y-auto flex-1 px-6">
         {/* Transcription Model */}
         <div className="mb-6">
           <p className="mb-3 text-xs font-medium uppercase tracking-widest text-muted-foreground">Transcription Model</p>
@@ -423,7 +424,8 @@ export function SettingsModal({ open, onClose }: Props) {
           )}
         </div>
 
-        <div className="mt-4 flex items-center justify-between">
+        </div>
+        <div className="mt-4 flex shrink-0 items-center justify-between px-6 pb-6">
           <button
             onClick={handleTest}
             disabled={testing || !apiKey}
