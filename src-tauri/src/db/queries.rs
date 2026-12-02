@@ -465,13 +465,14 @@ pub fn insert_segments_batch(conn: &Connection, segments: &[Segment]) -> Result<
 
 pub fn set_segment_text(conn: &Connection, segment_id: i64, text: Option<String>) -> Result<()> {
     conn.execute(
-        "UPDATE segments SET corrected_text = ?1 WHERE id = ?2",
+        "UPDATE segments SET corrected_text = ?1, corrected_by = CASE WHEN ?1 IS NULL THEN NULL ELSE 'user' END WHERE id = ?2",
         params![text, segment_id],
     )?;
     Ok(())
 }
 
-/// Guarded write — only sets corrected_text when no prior correction exists.
+/// Guarded write — sets corrected_text unless the user manually edited it
+/// (corrected_by = 'user'). Prior AI corrections (and legacy rows) may be overwritten.
 /// Used by the AI correction path to prevent overwriting user manual edits.
 /// Returns rows affected (0 = blocked).
 pub fn set_segment_correction_guarded(
@@ -481,7 +482,8 @@ pub fn set_segment_correction_guarded(
     text: &str,
 ) -> Result<usize> {
     let n = conn.execute(
-        "UPDATE segments SET corrected_text = ?1 WHERE id = ?2 AND job_id = ?3 AND corrected_text IS NULL",
+        "UPDATE segments SET corrected_text = ?1, corrected_by = 'ai'
+         WHERE id = ?2 AND job_id = ?3 AND (corrected_text IS NULL OR corrected_by IS NULL OR corrected_by = 'ai')",
         params![text, segment_id, job_id],
     )?;
     Ok(n)
@@ -899,13 +901,13 @@ mod tests {
     }
 
     #[test]
-    fn test_guarded_correction_blocked_on_ai_rerun() {
+    fn test_guarded_correction_allows_ai_rerun() {
         let (db, id) = setup_segment();
         let first = set_segment_correction_guarded(&db, id, "job-1", "ai fixed v1").unwrap();
         assert_eq!(first, 1);
         let second = set_segment_correction_guarded(&db, id, "job-1", "ai fixed v2").unwrap();
-        assert_eq!(second, 0);
+        assert_eq!(second, 1);
         let segs = get_segments(&db, "job-1").unwrap();
-        assert_eq!(segs[0].corrected_text.as_deref(), Some("ai fixed v1"));
+        assert_eq!(segs[0].corrected_text.as_deref(), Some("ai fixed v2"));
     }
 }

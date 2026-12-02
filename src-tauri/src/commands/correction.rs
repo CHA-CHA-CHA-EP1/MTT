@@ -6,7 +6,10 @@ use crate::db::queries;
 use crate::error::AppError;
 use crate::state::AppState;
 
-const BATCH_SIZE: usize = 20;
+// Small batches keep each request short enough to stay under gateway timeouts
+// (reasoning models can take a long time per call).
+const BATCH_SIZE: usize = 8;
+const MAX_RETRIES: usize = 2;
 
 fn build_prompt(instruction: &str) -> String {
     let base = "You are a transcript correction assistant. Fix grammar, spelling, punctuation, and proper nouns.\n\nRules:\n- Return ONLY valid JSON: {\"corrections\": [{\"id\": <number>, \"corrected\": \"<text>\"}, ...]}\n- Same number of items as input\n- Keep the same language and meaning\n- Do not merge or split segments\n- Fix obvious transcription errors only";
@@ -26,13 +29,15 @@ async fn call_ai(
     let base = config.effective_base_url();
     let mut body = serde_json::json!({
         "model": config.model,
-        "max_tokens": 4096,
         "messages": [
             { "role": "user", "content": format!("{}\n\nInput segments:\n{}", system_prompt, user_content) }
         ]
     });
 
     let req = if config.provider == "anthropic" {
+        // Anthropic requires max_tokens; OpenAI-compatible APIs don't, and omitting it
+        // keeps reasoning models from burning the budget on thinking (empty content).
+        body["max_tokens"] = serde_json::json!(16384);
         body["system"] = serde_json::json!("You are a helpful assistant that always responds with valid JSON.");
         client
             .post(format!("{base}/v1/messages"))
@@ -64,6 +69,16 @@ async fn call_ai(
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| AppError::Other(e.to_string()))?;
 
+    let finish_reason = json
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let had_reasoning = json
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.is_empty());
+
     let content = if config.provider == "anthropic" {
         json.pointer("/content/0/text")
             .and_then(|v| v.as_str())
@@ -75,6 +90,23 @@ async fn call_ai(
             .unwrap_or("")
             .to_string()
     };
+
+    // Drop any <think>...</think> block some reasoning models inline in content.
+    let content = match (content.find("<think>"), content.find("</think>")) {
+        (Some(a), Some(b)) if b > a => format!("{}{}", &content[..a], &content[b + 8..]),
+        _ => content,
+    };
+
+    if content.trim().is_empty() {
+        let mut why = String::from("AI returned an empty response.");
+        if had_reasoning {
+            why.push_str(" The model only produced reasoning output — try a non-reasoning model.");
+        }
+        if !finish_reason.is_empty() {
+            why.push_str(&format!(" finish_reason={finish_reason}."));
+        }
+        return Err(AppError::Other(why));
+    }
 
     Ok(content)
 }
@@ -113,9 +145,11 @@ pub async fn correct_transcript(
     let system_prompt = build_prompt(&instruction);
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| AppError::Other(e.to_string()))?;
     let mut corrected_count = 0usize;
+    let mut skipped_count = 0usize;
 
     for (batch_idx, batch) in segments.chunks(BATCH_SIZE).enumerate() {
         app.emit(
@@ -135,7 +169,20 @@ pub async fn correct_transcript(
 
         let user_content = serde_json::to_string(&input).unwrap();
 
-        let raw = match call_ai(&client, &config, &system_prompt, &user_content).await {
+        let mut attempt = 0;
+        let result = loop {
+            match call_ai(&client, &config, &system_prompt, &user_content).await {
+                Err(e) if attempt < MAX_RETRIES && {
+                    let m = e.to_string();
+                    m.contains("HTTP 502") || m.contains("HTTP 503") || m.contains("HTTP 504")
+                } => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                other => break other,
+            }
+        };
+        let raw = match result {
             Ok(r) => r,
             Err(e) => {
                 app.emit(
@@ -171,7 +218,7 @@ pub async fn correct_transcript(
                         if id >= 0 && !corrected.is_empty() && valid_ids.contains(&id) {
                             match queries::set_segment_correction_guarded(&conn, id, &job_id, corrected) {
                                 Ok(n) if n > 0 => corrected_count += 1,
-                                _ => {} // blocked: user already edited this segment
+                                _ => skipped_count += 1, // blocked: user already edited this segment
                             }
                         }
                     }
@@ -187,7 +234,7 @@ pub async fn correct_transcript(
 
     app.emit(
         "correction:done",
-        serde_json::json!({ "job_id": job_id, "corrected_count": corrected_count }),
+        serde_json::json!({ "job_id": job_id, "corrected_count": corrected_count, "skipped_count": skipped_count }),
     )
     .ok();
 

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS segments (
     end            REAL    NOT NULL,
     text           TEXT    NOT NULL,
     corrected_text TEXT,
+    corrected_by   TEXT,
     suspect        INTEGER NOT NULL DEFAULT 0
 );
 

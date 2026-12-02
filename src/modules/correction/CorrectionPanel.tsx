@@ -19,6 +19,7 @@ export function CorrectionPanel({ jobId, onClose, onDone }: Props) {
   const [instruction, setInstruction] = useState("");
   const [progress, setProgress] = useState({ current: 0, total: 0 });
   const [correctedCount, setCorrectedCount] = useState(0);
+  const [skippedCount, setSkippedCount] = useState(0);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -43,11 +44,12 @@ export function CorrectionPanel({ jobId, onClose, onDone }: Props) {
       "correction:progress",
       (e) => { if (e.payload.job_id === jobId) setProgress(e.payload); }
     );
-    const unlistenDone = await listen<{ job_id: string; corrected_count: number }>(
+    const unlistenDone = await listen<{ job_id: string; corrected_count: number; skipped_count?: number }>(
       "correction:done",
       (e) => {
         if (e.payload.job_id === jobId) {
           setCorrectedCount(e.payload.corrected_count);
+          setSkippedCount(e.payload.skipped_count ?? 0);
           setView("done");
           unlisten();
           unlistenDone();
@@ -170,6 +172,11 @@ export function CorrectionPanel({ jobId, onClose, onDone }: Props) {
               <p className="mt-0.5 text-xs text-muted-foreground">
                 {correctedCount} segments corrected
               </p>
+              {skippedCount > 0 && (
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {skippedCount} skipped (manually edited)
+                </p>
+              )}
             </div>
             <button
               onClick={() => setView("config")}
