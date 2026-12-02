@@ -1,4 +1,8 @@
 @import "tailwindcss";
+@source "../src";
+@source not "../exam_video";
+@source not "../transcription-worker";
+@source not "../screen-recorder";
 
 @custom-variant dark (&:is(.dark *));
 @custom-variant blue (&:is(.blue *));

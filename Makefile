@@ -141,7 +141,7 @@ build-release: install-worker install-recorder
 
 clean:
 	@cd "$(dir $(abspath $(lastword $(MAKEFILE_LIST))))" && \
-	for path in "$(VENV)" "node_modules" "src-tauri/target" "$(RECORDER)/.build" "$(RECORDER)/.swiftpm"; do \
+	for path in "$(VENV)" "node_modules/.vite" "node_modules" "dist" "src-tauri/target" "$(RECORDER)/.build" "$(RECORDER)/.swiftpm"; do \
 	    [ -n "$$path" ]         || { echo "ERROR: empty path, aborting"; exit 1; }; \
 	    case "$$path" in /*|~*) echo "ERROR: refusing absolute path: $$path"; exit 1 ;; esac; \
 	    [ -d "$$path" ] && rm -rf "$$path" && echo "  removed $$path" || true; \
