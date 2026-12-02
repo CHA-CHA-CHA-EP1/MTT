@@ -2,11 +2,21 @@ use serde::{Deserialize, Serialize};
 
 // --- Incoming (Rust → Python) ---
 
+fn default_engine() -> String { "standard".into() }
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IncomingMessage {
     Init { whisper_model: String },
-    TranscribeFile { id: String, file: String, mode: String, language: String, chunk_offset_secs: Option<f64> },
+    TranscribeFile {
+        id: String,
+        file: String,
+        mode: String,
+        language: String,
+        chunk_offset_secs: Option<f64>,
+        #[serde(default = "default_engine")]
+        engine: String,
+    },
     Cancel { id: String },
 }
 

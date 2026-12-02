@@ -179,6 +179,8 @@ pub fn run() {
             commands::settings::test_ai_connection,
             commands::settings::get_whisper_model,
             commands::settings::save_whisper_model,
+            commands::settings::get_transcription_engine,
+            commands::settings::save_transcription_engine,
             commands::notes::get_job_notes,
             commands::notes::save_job_notes,
             commands::chat::chat_with_transcript,

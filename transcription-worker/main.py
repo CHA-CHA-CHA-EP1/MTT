@@ -127,10 +127,11 @@ def main() -> None:
             lang = msg.language
             chunk_offset = msg.chunk_offset_secs or 0.0
             is_stream = msg.mode == "stream"
+            eng = msg.engine
             start_idx = job_next_idx.get(job_id, 0) if is_stream else 0
 
             mp = whisper_model_path
-            def run(jid: str = job_id, fp: str = file_path, ce: threading.Event = cancel_event, lg: str = lang, mp: str = mp, co: float = chunk_offset, si: int = start_idx, stream: bool = is_stream) -> None:
+            def run(jid: str = job_id, fp: str = file_path, ce: threading.Event = cancel_event, lg: str = lang, mp: str = mp, co: float = chunk_offset, si: int = start_idx, stream: bool = is_stream, engine: str = eng) -> None:
                 next_idx = si
                 terminal: str | None = None
                 qm = None
@@ -139,7 +140,7 @@ def main() -> None:
                     if qm is None:
                         qm = _load_qwen3(mp)
                         qwen3_cache[mp] = qm
-                for out in transcribe_file(fp, jid, vad_model, mp, corrector, ce, lg, qwen3_model=qm, chunk_offset_secs=co, start_idx=si):
+                for out in transcribe_file(fp, jid, vad_model, mp, corrector, ce, lg, qwen3_model=qm, chunk_offset_secs=co, start_idx=si, engine=engine):
                     _emit(out)
                     if hasattr(out, "segments"):
                         next_idx += len(out.segments)

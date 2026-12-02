@@ -223,6 +223,13 @@ export const getWhisperModel = () =>
 export const saveWhisperModel = (model: string) =>
   invoke<void>("save_whisper_model", { model });
 
+// Transcription engine
+export const getTranscriptionEngine = () =>
+  invoke<string>("get_transcription_engine");
+
+export const saveTranscriptionEngine = (engine: string) =>
+  invoke<void>("save_transcription_engine", { engine });
+
 // Correction
 export const correctTranscript = (jobId: string, model: string, instruction: string) =>
   invoke<void>("correct_transcript", { jobId, model, instruction });

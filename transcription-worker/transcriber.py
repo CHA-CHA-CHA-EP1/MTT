@@ -29,6 +29,8 @@ MAX_CHUNK = 28 * SR
 BATCH_SIZE = 15
 _mlx_lock = threading.Lock()
 OVERLAP = 3
+TWOPASS_WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
+MIN_SEG_SECS = 3.0
 GLOSSARY_TH = "การประชุม, สรุป, รายงาน, โปรเจกต์, ทีม, ผู้จัดการ, นักพัฒนา, ซอฟต์แวร์, แอปพลิเคชัน, ระบบ"
 GLOSSARY_EN = "meeting, summary, report, project, team, manager, developer, software, application, system"
 
@@ -72,6 +74,62 @@ def _ratio(text: str) -> float:
     return len(b) / max(1, len(zlib.compress(b)))
 
 
+def _twopass_chunk(
+    clip: np.ndarray,
+    offset: float,
+    chunk_duration: float,
+    qwen3_model,
+    language: str,
+) -> list[Segment]:
+    """Whisper timestamps + Qwen3 text per merged segment."""
+    lang = None if language == "auto" else language
+    with _mlx_lock:
+        r = mlx_whisper.transcribe(
+            clip,
+            path_or_hf_repo=TWOPASS_WHISPER_MODEL,
+            language=lang,
+            condition_on_previous_text=False,
+        )
+    whisper_segs = r.get("segments", [])
+    if not whisper_segs:
+        return []
+
+    # Merge short segments so Qwen3 gets enough audio context
+    merged: list[tuple[float, float]] = []
+    cur_start: float = whisper_segs[0]["start"]
+    cur_end: float = whisper_segs[0]["end"]
+    for seg in whisper_segs[1:]:
+        if cur_end - cur_start < MIN_SEG_SECS:
+            cur_end = seg["end"]
+        else:
+            merged.append((cur_start, cur_end))
+            cur_start = seg["start"]
+            cur_end = seg["end"]
+    merged.append((cur_start, cur_end))
+
+    out: list[Segment] = []
+    ctx = _qwen_context()
+    for seg_start, seg_end in merged:
+        sa = int(seg_start * SR)
+        sb = min(int(seg_end * SR), len(clip))
+        slice_audio = clip[sa:sb]
+        if len(slice_audio) < SR // 4:
+            continue
+        with _mlx_lock:
+            q_result = qwen3_model.transcribe(slice_audio, language=language if language != "auto" else None, context=ctx)
+        text = q_result.text.strip()
+        if _leaks_context(text) or not text:
+            continue
+        suspect = _ratio(text) > 2.8
+        out.append(Segment(
+            start=round(offset + seg_start, 2),
+            end=round(offset + seg_end, 2),
+            text=text,
+            suspect=suspect,
+        ))
+    return out
+
+
 def transcribe_file(
     file: str,
     job_id: str,
@@ -83,6 +141,7 @@ def transcribe_file(
     qwen3_model=None,
     chunk_offset_secs: float = 0.0,
     start_idx: int = 0,
+    engine: str = "standard",
 ) -> Generator[OutgoingMessage, None, None]:
     tmp_path = None
     try:
@@ -141,7 +200,11 @@ def transcribe_file(
             offset = a / SR
             chunk_duration = (b - a) / SR
 
-            if qwen3_model is not None:
+            if engine == "twopass" and qwen3_model is not None:
+                new_segs = _twopass_chunk(clip, offset, chunk_duration, qwen3_model, language)
+                text = " ".join(s.text for s in new_segs)
+                suspect = any(s.suspect for s in new_segs)
+            elif qwen3_model is not None:
                 with _mlx_lock:
                     result = qwen3_model.transcribe(
                         clip,

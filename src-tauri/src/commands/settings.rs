@@ -9,6 +9,7 @@ const AI_CONFIG_KEY: &str = "ai_config";
 const SUMMARY_CONFIG_KEY: &str = "summary_config";
 const WHISPER_MODEL_KEY: &str = "whisper_model";
 const DEFAULT_WHISPER_MODEL: &str = "mlx-community/whisper-large-v3-turbo";
+const TRANSCRIPTION_ENGINE_KEY: &str = "transcription_engine";
 
 const DEFAULT_PROMPT: &str = "Please summarize this meeting transcript. Include:\n1. Key discussion points\n2. Decisions made\n3. Action items with owners (if mentioned)\n\nBe concise and use the same language as the transcript.";
 
@@ -139,6 +140,26 @@ pub async fn list_ai_models(config: AiConfig) -> Result<Vec<String>, AppError> {
     }
 
     Err(AppError::Other(format!("unexpected response format: {}", body)))
+}
+
+pub fn get_transcription_engine_value(app: &AppHandle) -> Result<String, AppError> {
+    let store = app.store(STORE_FILE).map_err(|e| AppError::Other(e.to_string()))?;
+    Ok(store.get(TRANSCRIPTION_ENGINE_KEY)
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| "standard".to_string()))
+}
+
+#[tauri::command]
+pub fn get_transcription_engine(app: AppHandle) -> Result<String, AppError> {
+    get_transcription_engine_value(&app)
+}
+
+#[tauri::command]
+pub fn save_transcription_engine(app: AppHandle, engine: String) -> Result<(), AppError> {
+    let store = app.store(STORE_FILE).map_err(|e| AppError::Other(e.to_string()))?;
+    store.set(TRANSCRIPTION_ENGINE_KEY, serde_json::Value::String(engine));
+    store.save().map_err(|e| AppError::Other(e.to_string()))?;
+    Ok(())
 }
 
 #[tauri::command]
