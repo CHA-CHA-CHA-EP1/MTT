@@ -43,3 +43,5 @@ tests/e2e/shots/
 tests/e2e/node_modules/
 tests/e2e/package.json
 tests/e2e/bun.lock
+
+./exam_video/*
