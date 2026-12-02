@@ -30,7 +30,7 @@ class TranscribeFileMessage(BaseModel):
     mode: Literal["offline", "stream"] = "offline"
     language: str = "th"
     chunk_offset_secs: Optional[float] = None
-    engine: Literal["standard", "twopass", "pathumma"] = "standard"
+    engine: Literal["pathumma"] = "pathumma"
 
 
 class CancelMessage(BaseModel):
