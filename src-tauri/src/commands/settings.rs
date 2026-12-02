@@ -146,7 +146,7 @@ pub fn get_transcription_engine_value(app: &AppHandle) -> Result<String, AppErro
     let store = app.store(STORE_FILE).map_err(|e| AppError::Other(e.to_string()))?;
     Ok(store.get(TRANSCRIPTION_ENGINE_KEY)
         .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_else(|| "standard".to_string()))
+        .unwrap_or_else(|| "pathumma".to_string()))
 }
 
 #[tauri::command]

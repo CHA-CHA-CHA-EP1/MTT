@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // --- Incoming (Rust → Python) ---
 
-fn default_engine() -> String { "standard".into() }
+fn default_engine() -> String { "pathumma".into() }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

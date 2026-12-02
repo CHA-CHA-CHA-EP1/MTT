@@ -232,7 +232,7 @@ export function SettingsModal({ open, onClose }: Props) {
           <p className="mb-3 text-xs font-medium uppercase tracking-widest text-muted-foreground">Transcription Mode</p>
           <div className="space-y-1.5">
             {([
-              { id: "standard", label: "Standard", description: "Single-pass, faster" },
+              { id: "standard", label: "Qwen3 ASR", description: "Single-pass, faster" },
               { id: "pathumma", label: "Pathumma (Thai)", description: "Thai RNNT + Qwen3, highest accuracy" },
             ] as const).map((m) => (
               <button
