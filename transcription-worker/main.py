@@ -108,22 +108,17 @@ def main() -> None:
             continue
 
         if isinstance(msg, InitMessage):
-            _log(f"loading models: {msg.whisper_model}")
+            _log(f"init: whisper_model={msg.whisper_model}")
             try:
                 if vad_model is None:
                     from silero_vad import load_silero_vad
                     vad_model = load_silero_vad()
                     corrector = Corrector()
-                if _is_qwen3(msg.whisper_model):
-                    if msg.whisper_model not in qwen3_cache:
-                        qwen3_cache[msg.whisper_model] = _load_qwen3(msg.whisper_model)
-                else:
-                    _warmup(msg.whisper_model)
                 whisper_model_path = msg.whisper_model
                 _emit(ReadyMessage())
             except Exception as e:
                 _log(f"init error: {e}")
-                _emit(ErrorMessage(id="", message=f"Failed to load model '{msg.whisper_model}': {e}"))
+                _emit(ErrorMessage(id="", message=f"Init failed: {e}"))
 
         elif isinstance(msg, TranscribeFileMessage):
             if vad_model is None or whisper_model_path is None or corrector is None:
@@ -147,12 +142,12 @@ def main() -> None:
                 next_idx = si
                 terminal: str | None = None
                 qm = None
-                if _is_qwen3(mp):
+                if engine != "pathumma" and _is_qwen3(mp):
                     qm = qwen3_cache.get(mp)
                     if qm is None:
                         qm = _load_qwen3(mp)
                         qwen3_cache[mp] = qm
-                if engine in ("twopass", "pathumma") and pathumma_model is None:
+                if engine == "pathumma" and pathumma_model is None:
                     _log("loading Pathumma-parakeet-rnnt-th-0.6b...")
                     try:
                         pathumma_model = _load_pathumma()
