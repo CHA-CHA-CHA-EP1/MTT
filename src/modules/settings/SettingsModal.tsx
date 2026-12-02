@@ -41,7 +41,7 @@ export function SettingsModal({ open, onClose }: Props) {
   const [headersText, setHeadersText] = useState("");
   const { model: whisperModel, save: saveWhisper } = useWhisperStore();
   const [pendingWhisperModel, setPendingWhisperModel] = useState(whisperModel);
-  const [engine, setEngine] = useState<"standard" | "twopass" | "pathumma">("standard");
+  const [engine, setEngine] = useState<"standard" | "pathumma">("standard");
   const vimMode = useEditorStore((s) => s.vimMode);
   const setVimMode = useEditorStore((s) => s.setVimMode);
   const [reloading, setReloading] = useState(false);
@@ -59,7 +59,7 @@ export function SettingsModal({ open, onClose }: Props) {
   useEffect(() => {
     if (open) {
       setPendingWhisperModel(whisperModel);
-      getTranscriptionEngine().then((e) => setEngine(e as "standard" | "twopass" | "pathumma")).catch(() => {});
+      getTranscriptionEngine().then((e) => setEngine(e as "standard" | "pathumma")).catch(() => {});
     }
   }, [open, whisperModel]);
 
@@ -233,7 +233,6 @@ export function SettingsModal({ open, onClose }: Props) {
           <div className="space-y-1.5">
             {([
               { id: "standard", label: "Standard", description: "Single-pass, faster" },
-              { id: "twopass", label: "Two-Pass", description: "Whisper + Qwen3 text, ~2× slower" },
               { id: "pathumma", label: "Pathumma (Thai)", description: "Thai RNNT + Qwen3, highest accuracy" },
             ] as const).map((m) => (
               <button
