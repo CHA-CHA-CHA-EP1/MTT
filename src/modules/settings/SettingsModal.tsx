@@ -41,7 +41,7 @@ export function SettingsModal({ open, onClose }: Props) {
   const [headersText, setHeadersText] = useState("");
   const { model: whisperModel, save: saveWhisper } = useWhisperStore();
   const [pendingWhisperModel, setPendingWhisperModel] = useState(whisperModel);
-  const [engine, setEngine] = useState<"standard" | "pathumma">("standard");
+  const [engine, setEngine] = useState<"standard" | "pathumma">("pathumma");
   const vimMode = useEditorStore((s) => s.vimMode);
   const setVimMode = useEditorStore((s) => s.setVimMode);
   const [reloading, setReloading] = useState(false);
@@ -183,8 +183,8 @@ export function SettingsModal({ open, onClose }: Props) {
         </div>
 
         <div className="overflow-y-auto flex-1 px-6">
-        {/* Transcription Model — hidden when Pathumma engine is active (it has its own model) */}
-        {engine !== "pathumma" && <div className="mb-6">
+        {/* Transcription Model — hidden; Pathumma is the primary engine */}
+        {false && <div className="mb-6">
           <p className="mb-3 text-xs font-medium uppercase tracking-widest text-muted-foreground">Transcription Model</p>
           <div className="space-y-1.5">
             {WHISPER_MODELS.map((m) => (
