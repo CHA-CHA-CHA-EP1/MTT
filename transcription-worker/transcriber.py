@@ -29,6 +29,8 @@ MAX_CHUNK = 28 * SR
 BATCH_SIZE = 15
 _mlx_lock = threading.Lock()
 OVERLAP = 3
+PATHUMMA_MODEL = "nectec/Pathumma-parakeet-rnnt-th-0.6b"
+MIN_SEG_SECS = 3.0
 GLOSSARY_TH = "การประชุม, สรุป, รายงาน, โปรเจกต์, ทีม, ผู้จัดการ, นักพัฒนา, ซอฟต์แวร์, แอปพลิเคชัน, ระบบ"
 GLOSSARY_EN = "meeting, summary, report, project, team, manager, developer, software, application, system"
 
@@ -72,6 +74,86 @@ def _ratio(text: str) -> float:
     return len(b) / max(1, len(zlib.compress(b)))
 
 
+def _pathumma_segments(clip: np.ndarray, pathumma_model) -> list[tuple[float, float]]:
+    """Run Pathumma on a clip, return (start, end) pairs in seconds."""
+    import glob as _glob
+    import soundfile as sf
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        sf.write(tmp_path, clip, SR)
+        results = pathumma_model.transcribe([tmp_path], timestamps=True, verbose=False)
+        hyp = results[0] if results else None
+    finally:
+        os.unlink(tmp_path)
+
+    if hyp is None:
+        return []
+
+    # Extract word-level timestamps if available, otherwise return full chunk
+    words = getattr(hyp, "timestamp", None) or getattr(hyp, "words", None)
+    if words:
+        # Build segments by grouping words with MIN_SEG_SECS merging
+        segs: list[tuple[float, float]] = []
+        cur_s = words[0][0] if isinstance(words[0], (list, tuple)) else getattr(words[0], "start", 0.0)
+        cur_e = words[0][1] if isinstance(words[0], (list, tuple)) else getattr(words[0], "end", 0.0)
+        for w in words[1:]:
+            ws = w[0] if isinstance(w, (list, tuple)) else getattr(w, "start", cur_e)
+            we = w[1] if isinstance(w, (list, tuple)) else getattr(w, "end", cur_e)
+            if we - cur_s < MIN_SEG_SECS:
+                cur_e = we
+            else:
+                segs.append((cur_s, cur_e))
+                cur_s, cur_e = ws, we
+        segs.append((cur_s, cur_e))
+        return segs
+
+    # Fallback: single segment covering the whole clip
+    return [(0.0, len(clip) / SR)]
+
+
+def _twopass_chunk(
+    clip: np.ndarray,
+    offset: float,
+    chunk_duration: float,
+    qwen3_model,
+    language: str,
+    pathumma_model=None,
+) -> list[Segment]:
+    """Pathumma timestamps + Qwen3 text per merged segment."""
+    if pathumma_model is not None:
+        merged = _pathumma_segments(clip, pathumma_model)
+    else:
+        # Fallback: single segment from VAD chunk boundaries
+        merged = [(0.0, chunk_duration)]
+
+    if not merged:
+        return []
+
+    out: list[Segment] = []
+    ctx = _qwen_context()
+    for seg_start, seg_end in merged:
+        sa = int(seg_start * SR)
+        sb = min(int(seg_end * SR), len(clip))
+        slice_audio = clip[sa:sb]
+        if len(slice_audio) < SR // 4:
+            continue
+        with _mlx_lock:
+            q_result = qwen3_model.transcribe(slice_audio, language=language if language != "auto" else None, context=ctx)
+        text = q_result.text.strip()
+        if _leaks_context(text) or not text:
+            continue
+        suspect = _ratio(text) > 2.8
+        out.append(Segment(
+            start=round(offset + seg_start, 2),
+            end=round(offset + seg_end, 2),
+            text=text,
+            suspect=suspect,
+        ))
+    return out
+
+
 def transcribe_file(
     file: str,
     job_id: str,
@@ -83,6 +165,8 @@ def transcribe_file(
     qwen3_model=None,
     chunk_offset_secs: float = 0.0,
     start_idx: int = 0,
+    engine: str = "standard",
+    pathumma_model=None,
 ) -> Generator[OutgoingMessage, None, None]:
     tmp_path = None
     try:
@@ -141,7 +225,24 @@ def transcribe_file(
             offset = a / SR
             chunk_duration = (b - a) / SR
 
-            if qwen3_model is not None:
+            if engine == "twopass" and qwen3_model is not None:
+                new_segs = _twopass_chunk(clip, offset, chunk_duration, qwen3_model, language, pathumma_model=pathumma_model)
+            elif engine == "pathumma" and pathumma_model is not None:
+                import soundfile as sf
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    wav_path = tmp.name
+                try:
+                    sf.write(wav_path, clip, SR)
+                    results = pathumma_model.transcribe([wav_path], verbose=False)
+                    raw = results[0] if results else None
+                finally:
+                    os.unlink(wav_path)
+                text = (raw.text if hasattr(raw, "text") else str(raw)).strip() if raw else ""
+                suspect = _ratio(text) > 2.8 or not text
+                new_segs = [Segment(start=round(offset, 2), end=round(offset + chunk_duration, 2), text=text, suspect=suspect)] if text else []
+                text = " ".join(s.text for s in new_segs)
+                suspect = any(s.suspect for s in new_segs)
+            elif qwen3_model is not None:
                 with _mlx_lock:
                     result = qwen3_model.transcribe(
                         clip,

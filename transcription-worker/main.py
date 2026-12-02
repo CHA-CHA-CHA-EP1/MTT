@@ -38,6 +38,17 @@ def _is_qwen3(model_id: str) -> bool:
     return "Qwen3-ASR" in model_id or "qwen3-asr" in model_id.lower()
 
 
+def _load_pathumma() -> Any:
+    import glob
+    import nemo.collections.asr as nemo_asr
+    nemo_files = glob.glob(os.path.expanduser(
+        "~/.cache/torch/NeMo/**/Pathumma-parakeet-rnnt-th-0.6b/**/*.nemo"
+    ), recursive=True)
+    if nemo_files:
+        return nemo_asr.models.ASRModel.restore_from(nemo_files[0])
+    return nemo_asr.models.ASRModel.from_pretrained("nectec/Pathumma-parakeet-rnnt-th-0.6b")
+
+
 def _load_qwen3(model_id: str) -> Any:
     """Load Qwen3-ASR on a throwaway thread.
 
@@ -78,6 +89,7 @@ def main() -> None:
     vad_model = None
     whisper_model_path: str | None = None
     qwen3_model = None
+    pathumma_model: Any | None = None
     corrector: Corrector | None = None
     active_jobs: dict[str, threading.Event] = {}
     active_threads: list[threading.Thread] = []
@@ -97,13 +109,12 @@ def main() -> None:
             continue
 
         if isinstance(msg, InitMessage):
-            _log(f"loading models: {msg.whisper_model}")
+            _log(f"loading models: {msg.whisper_model} engine={msg.engine}")
             try:
                 if vad_model is None:
                     vad_model = load_silero_vad()
                     corrector = Corrector()
                 if _is_qwen3(msg.whisper_model):
-                    # Warm the Qwen3 cache so the first real job doesn't pay the load.
                     if msg.whisper_model not in qwen3_cache:
                         qwen3_cache[msg.whisper_model] = _load_qwen3(msg.whisper_model)
                 else:
@@ -127,10 +138,12 @@ def main() -> None:
             lang = msg.language
             chunk_offset = msg.chunk_offset_secs or 0.0
             is_stream = msg.mode == "stream"
+            eng = msg.engine
             start_idx = job_next_idx.get(job_id, 0) if is_stream else 0
 
             mp = whisper_model_path
-            def run(jid: str = job_id, fp: str = file_path, ce: threading.Event = cancel_event, lg: str = lang, mp: str = mp, co: float = chunk_offset, si: int = start_idx, stream: bool = is_stream) -> None:
+            def run(jid: str = job_id, fp: str = file_path, ce: threading.Event = cancel_event, lg: str = lang, mp: str = mp, co: float = chunk_offset, si: int = start_idx, stream: bool = is_stream, engine: str = eng) -> None:
+                nonlocal pathumma_model
                 next_idx = si
                 terminal: str | None = None
                 qm = None
@@ -139,7 +152,14 @@ def main() -> None:
                     if qm is None:
                         qm = _load_qwen3(mp)
                         qwen3_cache[mp] = qm
-                for out in transcribe_file(fp, jid, vad_model, mp, corrector, ce, lg, qwen3_model=qm, chunk_offset_secs=co, start_idx=si):
+                if engine in ("twopass", "pathumma") and pathumma_model is None:
+                    _log("loading Pathumma-parakeet-rnnt-th-0.6b...")
+                    try:
+                        pathumma_model = _load_pathumma()
+                        _log("Pathumma ready")
+                    except Exception as pe:
+                        _log(f"Pathumma load failed (non-fatal): {pe}")
+                for out in transcribe_file(fp, jid, vad_model, mp, corrector, ce, lg, qwen3_model=qm, chunk_offset_secs=co, start_idx=si, engine=engine, pathumma_model=pathumma_model):
                     _emit(out)
                     if hasattr(out, "segments"):
                         next_idx += len(out.segments)

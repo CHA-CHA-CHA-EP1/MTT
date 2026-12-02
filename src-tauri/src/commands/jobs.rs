@@ -59,9 +59,12 @@ pub fn cancel_job(state: State<AppState>, id: String) -> Result<(), AppError> {
 #[tauri::command]
 pub fn retranscribe_job(
     state: State<AppState>,
+    app: tauri::AppHandle,
     id: String,
     language: String,
 ) -> Result<(), AppError> {
+    let engine = crate::commands::settings::get_transcription_engine_value(&app)
+        .unwrap_or_else(|_| "standard".into());
     let file_path = {
         let conn = state.db.get()?;
         queries::get_job(&conn, &id)?
@@ -82,6 +85,7 @@ pub fn retranscribe_job(
         mode: "offline".into(),
         language,
         chunk_offset_secs: None,
+        engine,
     })?;
     Ok(())
 }
@@ -106,6 +110,7 @@ pub fn transcribe_live_chunk(
         mode: "stream".into(),
         language,
         chunk_offset_secs: Some(chunk_offset_secs),
+        engine: "standard".into(),
     })?;
     Ok(())
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { X, Loader2, AlertCircle, HardDrive, FolderOpen } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { AiConfig, AiProvider, PROVIDER_DEFAULTS, StorageInfo, getAiConfig, getStorageInfo, listAiModels, saveAiConfig, testAiConnection, initWorker } from "@/lib/tauri";
+import { AiConfig, AiProvider, PROVIDER_DEFAULTS, StorageInfo, getAiConfig, getStorageInfo, listAiModels, saveAiConfig, testAiConnection, initWorker, getTranscriptionEngine, saveTranscriptionEngine } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 import { WHISPER_MODELS, useWhisperStore } from "@/lib/whisperConfig";
 import { useEditorStore } from "@/lib/editorConfig";
@@ -41,6 +41,7 @@ export function SettingsModal({ open, onClose }: Props) {
   const [headersText, setHeadersText] = useState("");
   const { model: whisperModel, save: saveWhisper } = useWhisperStore();
   const [pendingWhisperModel, setPendingWhisperModel] = useState(whisperModel);
+  const [engine, setEngine] = useState<"standard" | "twopass" | "pathumma">("standard");
   const vimMode = useEditorStore((s) => s.vimMode);
   const setVimMode = useEditorStore((s) => s.setVimMode);
   const [reloading, setReloading] = useState(false);
@@ -56,7 +57,10 @@ export function SettingsModal({ open, onClose }: Props) {
   const overlayRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (open) setPendingWhisperModel(whisperModel);
+    if (open) {
+      setPendingWhisperModel(whisperModel);
+      getTranscriptionEngine().then((e) => setEngine(e as "standard" | "twopass" | "pathumma")).catch(() => {});
+    }
   }, [open, whisperModel]);
 
   useEffect(() => {
@@ -220,6 +224,33 @@ export function SettingsModal({ open, onClose }: Props) {
               <span>{initError}</span>
             </div>
           )}
+        </div>
+
+        {/* Transcription Mode */}
+        <div className="mb-6 border-t pt-5">
+          <p className="mb-3 text-xs font-medium uppercase tracking-widest text-muted-foreground">Transcription Mode</p>
+          <div className="space-y-1.5">
+            {([
+              { id: "standard", label: "Standard", description: "Single-pass, faster" },
+              { id: "twopass", label: "Two-Pass Accurate", description: "Whisper timing + Qwen3 text — better CC sync, ~2× slower" },
+              { id: "pathumma", label: "Pathumma (Thai)", description: "Pathumma-parakeet RNNT Thai-EN + Qwen3 text — highest Thai accuracy" },
+            ] as const).map((m) => (
+              <button
+                key={m.id}
+                onClick={() => { setEngine(m.id); saveTranscriptionEngine(m.id); }}
+                className={cn(
+                  "flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-left transition-colors",
+                  engine === m.id ? "border-foreground/40 bg-foreground/5" : "hover:bg-accent"
+                )}
+              >
+                <div>
+                  <p className="text-sm font-medium leading-tight">{m.label}</p>
+                  <p className="text-xs text-muted-foreground">{m.description}</p>
+                </div>
+                {engine === m.id && <span className="ml-3 h-2 w-2 shrink-0 rounded-full bg-foreground block" />}
+              </button>
+            ))}
+          </div>
         </div>
 
         <p className="mb-4 text-xs font-medium uppercase tracking-widest text-muted-foreground">AI Provider</p>

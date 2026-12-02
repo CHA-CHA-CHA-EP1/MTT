@@ -4,3 +4,5 @@ silero-vad
 anthropic
 numpy
 torch
+soundfile
+nemo_toolkit[asr]
