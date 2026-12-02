@@ -36,6 +36,37 @@ def _glossary(language: str) -> str:
     return GLOSSARY_TH if language == "th" else GLOSSARY_EN
 
 
+# Static Qwen3-ASR context (system-prompt "background knowledge"/hotwords).
+# Passed on every chunk of the Qwen path only; Whisper keeps using _glossary().
+# Set MTT_QWEN_CONTEXT=off to disable (useful for A/B comparison).
+QWEN_CONTEXT = """การประชุมภาษาไทยเรื่อง Solution Architecture ได้แก่ architecture design review, consult, workflow, DevOps และ security ผู้พูดพูดภาษาไทยสลับกับศัพท์เทคนิคภาษาอังกฤษ เช่น "ตัว Lambda จะ trigger มาที่ S3 bucket แล้ว Data Platform ค่อยมา pick up ไฟล์ CSV ไปทำ transform ต่อ" ถอดเสียงภาษาไทยเป็นตัวอักษรไทย และศัพท์เทคนิคเป็นภาษาอังกฤษ
+
+Architecture: solution architecture, architecture design, ARB (Architecture Review Board), ADR, component, microservice, monolith, event-driven, orchestration, orchestrator, engine, workflow, domain service, use case, interim solution, short term, mid term, long term solution, trade-off, decision, impact, enhance, consolidate, centralize, bypass, responsibility, ownership, data owner, source of truth, high availability, scalability, latency, throughput, SLA, RTO, RPO, multi-region, disaster recovery, requirement, key discussion.
+Integration and data: API, REST, gRPC, endpoint, webhook, API key, credential, rate limit, transaction per minute, IP whitelist, Kafka, Kinesis, topic, producer, consumer, trigger, outbox pattern, idempotent, race condition, batch, real-time, scheduler, pipeline, transform, CSV, Parquet, Iceberg, Iceberg table, raw data, curated layer, persist, data quality, Data Platform, ETL, S3, bucket, Redis, TTL, PostgreSQL, queue, SQS, SNS.
+Cloud and DevOps: AWS, Lambda, EventBridge, ECS, Fargate, EKS, Kubernetes, Docker, VPC, subnet, CIDR, load balancer, Terraform, CI/CD, Airflow, SRE, deployment, rollout, rollback, config, change request, change freeze, observability, monitoring, CloudWatch, Prometheus, Grafana, end of day, EOD, month-end, business day, weekday, weekend.
+Security: IAM, role, policy, least privilege, SSO, OAuth, JWT, mTLS, KMS, encryption at rest, encryption in transit, secret, Secrets Manager, WAF, firewall, security group, audit log, compliance, PDPA, zero trust.
+Internal system names (often spoken as letters): CCD, DP (Data Platform / Digital Platform), DDP, DPP, DCB (Digital Core Bank), CBS (Core Bank System), Core Banking, CDI, eKYC, KYC Score, Opics, ThaiBMA, Cortex, email gateway, Treasury, Risk, Bond, Mutual Fund."""
+
+
+def _qwen_context() -> str | None:
+    if os.environ.get("MTT_QWEN_CONTEXT", "").lower() in ("off", "0", "false"):
+        return None
+    return QWEN_CONTEXT
+
+
+def _leaks_context(text: str) -> bool:
+    """True when the model regurgitated the context instead of transcribing.
+
+    Observed on near-silent/noisy clips: with a context set, Qwen3-ASR can emit
+    the context text itself. Real speech never reproduces a 30-char run of the
+    comma-separated context verbatim.
+    """
+    t = text.strip()
+    if len(t) < 30:
+        return False
+    return any(t[i : i + 30] in QWEN_CONTEXT for i in range(0, len(t) - 29, 10))
+
+
 def _ratio(text: str) -> float:
     b = text.encode()
     return len(b) / max(1, len(zlib.compress(b)))
@@ -112,8 +143,14 @@ def transcribe_file(
 
             if qwen3_model is not None:
                 with _mlx_lock:
-                    result = qwen3_model.transcribe(clip, language=language if language != "auto" else None)
+                    result = qwen3_model.transcribe(
+                        clip,
+                        language=language if language != "auto" else None,
+                        context=_qwen_context(),
+                    )
                 text = result.text.strip()
+                if _leaks_context(text):
+                    text = ""
                 suspect = _ratio(text) > 2.8 or not text
                 new_segs = [Segment(start=round(offset, 2), end=round(offset + chunk_duration, 2), text=text, suspect=suspect)] if text else []
             else:
