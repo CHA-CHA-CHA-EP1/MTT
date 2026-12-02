@@ -7,10 +7,7 @@ import threading
 import zlib
 from collections.abc import Generator
 
-import mlx_whisper
 import numpy as np
-import torch
-from silero_vad import get_speech_timestamps
 
 from corrector import Corrector
 from protocol import (
@@ -183,6 +180,8 @@ def transcribe_file(
         )
         audio = np.memmap(tmp_path, dtype=np.float32, mode='r')
 
+        import torch
+        from silero_vad import get_speech_timestamps
         speech = get_speech_timestamps(
             torch.from_numpy(audio),
             vad_model,
@@ -255,6 +254,7 @@ def transcribe_file(
                 suspect = _ratio(text) > 2.8 or not text
                 new_segs = [Segment(start=round(offset, 2), end=round(offset + chunk_duration, 2), text=text, suspect=suspect)] if text else []
             else:
+                import mlx_whisper
                 prompt = (glossary + " " + tail).strip()
                 with _mlx_lock:
                     r = mlx_whisper.transcribe(

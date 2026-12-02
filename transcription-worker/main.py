@@ -4,10 +4,8 @@ import sys
 import threading
 from typing import Any
 
-import mlx_whisper
 import numpy as np
 from pydantic import TypeAdapter, ValidationError
-from silero_vad import load_silero_vad
 
 from corrector import Corrector
 from protocol import (
@@ -78,6 +76,7 @@ def _load_qwen3(model_id: str) -> Any:
 def _warmup(model_path: str) -> None:
     if _is_qwen3(model_path):
         return  # from_pretrained in init is sufficient
+    import mlx_whisper
     dummy = np.zeros(SR, dtype=np.float32)
     mlx_whisper.transcribe(dummy, path_or_hf_repo=model_path, language="th")
 
@@ -112,6 +111,7 @@ def main() -> None:
             _log(f"loading models: {msg.whisper_model}")
             try:
                 if vad_model is None:
+                    from silero_vad import load_silero_vad
                     vad_model = load_silero_vad()
                     corrector = Corrector()
                 if _is_qwen3(msg.whisper_model):
