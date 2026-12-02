@@ -109,7 +109,7 @@ def main() -> None:
             continue
 
         if isinstance(msg, InitMessage):
-            _log(f"loading models: {msg.whisper_model} engine={msg.engine}")
+            _log(f"loading models: {msg.whisper_model}")
             try:
                 if vad_model is None:
                     vad_model = load_silero_vad()
