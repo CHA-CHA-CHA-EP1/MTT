@@ -215,6 +215,7 @@ mod tests {
             mode: "offline".into(),
             language: "th".into(),
             chunk_offset_secs: None,
+            engine: "pathumma".into(),
         }).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(500));
 

@@ -110,6 +110,13 @@ export const retranscribeJob = (id: string, language: string) =>
 export const transcribeLiveChunk = (jobId: string, chunkPath: string, chunkOffsetSecs: number, language: string) =>
   invoke<void>("transcribe_live_chunk", { jobId, chunkPath, chunkOffsetSecs, language });
 
+export interface LiveChunk { index: number; path: string; offset: number }
+export const getPendingLiveChunks = (jobId: string) =>
+  invoke<LiveChunk[]>("get_pending_live_chunks", { jobId });
+
+export const flushLiveStream = (jobId: string) =>
+  invoke<void>("flush_live_stream", { jobId });
+
 export const deleteJob = (id: string) =>
   invoke<void>("delete_job", { id });
 
@@ -138,8 +145,8 @@ export const saveJobNotes = (id: string, notes: string) =>
 export const getSegments = (jobId: string) =>
   invoke<Segment[]>("get_segments", { jobId });
 
-export const getSegmentsSince = (jobId: string, minIdx: number) =>
-  invoke<Segment[]>("get_segments_since", { jobId, minIdx });
+export const getSegmentsAfterId = (jobId: string, afterId: number) =>
+  invoke<Segment[]>("get_segments_after_id", { jobId, afterId });
 
 export const searchSegments = (query: string) =>
   invoke<Segment[]>("search_segments", { query });

@@ -18,6 +18,8 @@ pub enum IncomingMessage {
         engine: String,
     },
     Cancel { id: String },
+    /// End of a live recording: transcribe audio still held back for stitching.
+    Flush { id: String },
 }
 
 // --- Outgoing (Python → Rust) ---
@@ -61,6 +63,7 @@ mod tests {
             mode: "offline".into(),
             language: "th".into(),
             chunk_offset_secs: None,
+            engine: "pathumma".into(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""type":"transcribe_file""#));

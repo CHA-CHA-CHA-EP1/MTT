@@ -158,6 +158,8 @@ pub fn run() {
             commands::jobs::cancel_job,
             commands::jobs::retranscribe_job,
             commands::jobs::transcribe_live_chunk,
+            commands::jobs::flush_live_stream,
+            commands::recording::get_pending_live_chunks,
             commands::jobs::delete_job,
             commands::jobs::list_jobs_by_project,
             commands::jobs::list_jobs_by_space,
@@ -165,7 +167,7 @@ pub fn run() {
             commands::jobs::get_job,
             commands::jobs::rename_meeting,
             commands::segments::get_segments,
-            commands::segments::get_segments_since,
+            commands::segments::get_segments_after_id,
             commands::segments::search_segments,
             commands::segments::search_segments_in_job,
             commands::segments::update_segment,
@@ -351,7 +353,7 @@ fn handle_worker_message(
                         suspect: seg.suspect,
                     }
                 }).collect();
-                queries::insert_segments_batch(&conn, &db_segs).ok();
+                queries::append_segments(&conn, &db_segs).ok();
             }
             app.emit("worker:chunk", serde_json::json!({ "id": id, "index": index })).ok();
         }

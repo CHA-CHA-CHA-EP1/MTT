@@ -64,7 +64,7 @@ pub fn retranscribe_job(
     language: String,
 ) -> Result<(), AppError> {
     let engine = crate::commands::settings::get_transcription_engine_value(&app)
-        .unwrap_or_else(|_| "standard".into());
+        .unwrap_or_else(|_| "pathumma".into());
     let file_path = {
         let conn = state.db.get()?;
         queries::get_job(&conn, &id)?
@@ -103,6 +103,7 @@ pub fn transcribe_live_chunk(
             "UPDATE jobs SET status = 'running' WHERE id = ?1 AND status = 'recording'",
             rusqlite::params![job_id],
         ).ok();
+        queries::mark_chunk_dispatched(&conn, &job_id, &chunk_path).ok();
     }
     state.worker.send(&IncomingMessage::TranscribeFile {
         id: job_id,
@@ -110,8 +111,15 @@ pub fn transcribe_live_chunk(
         mode: "stream".into(),
         language,
         chunk_offset_secs: Some(chunk_offset_secs),
-        engine: "standard".into(),
+        engine: "pathumma".into(),
     })?;
+    Ok(())
+}
+
+/// Call once after the last live chunk of a recording has finished transcribing.
+#[tauri::command]
+pub fn flush_live_stream(state: State<AppState>, job_id: String) -> Result<(), AppError> {
+    state.worker.send(&IncomingMessage::Flush { id: job_id })?;
     Ok(())
 }
 

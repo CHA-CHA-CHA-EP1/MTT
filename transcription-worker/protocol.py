@@ -38,8 +38,14 @@ class CancelMessage(BaseModel):
     id: str
 
 
+class FlushMessage(BaseModel):
+    """End of a live recording: transcribe any audio still held back for stitching."""
+    type: Literal["flush"]
+    id: str
+
+
 IncomingMessage = Annotated[
-    Union[InitMessage, TranscribeFileMessage, CancelMessage],
+    Union[InitMessage, TranscribeFileMessage, CancelMessage, FlushMessage],
     Field(discriminator="type"),
 ]
 

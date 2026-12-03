@@ -11,9 +11,9 @@ pub fn get_segments(state: State<AppState>, job_id: String) -> Result<Vec<Segmen
 }
 
 #[tauri::command]
-pub fn get_segments_since(state: State<AppState>, job_id: String, min_idx: i64) -> Result<Vec<Segment>, AppError> {
+pub fn get_segments_after_id(state: State<AppState>, job_id: String, after_id: i64) -> Result<Vec<Segment>, AppError> {
     let conn = state.db.get()?;
-    Ok(queries::get_segments_since(&conn, &job_id, min_idx)?)
+    Ok(queries::get_segments_after_id(&conn, &job_id, after_id)?)
 }
 
 #[tauri::command]

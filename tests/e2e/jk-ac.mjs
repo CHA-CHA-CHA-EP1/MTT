@@ -19,7 +19,7 @@ const MOCK = `
   const handlers = {
     'list_spaces': () => [{ id: 's1', name: 'QA Space', created_at: 1700000000, pinned: true }],
     'list_folders': () => [], 'list_jobs_by_space': () => [job], 'list_jobs_by_project': () => [job],
-    'get_job': () => job, 'get_segments': () => [], 'get_segments_since': () => [],
+    'get_job': () => job, 'get_segments': () => [], 'get_segments_after_id': () => [],
     'get_job_notes': () => ${JSON.stringify(NOTES)},
     'save_job_notes': () => null, 'get_ai_config': () => null,
     'get_storage_info': () => ({ path: '/tmp', size_bytes: 1 }),

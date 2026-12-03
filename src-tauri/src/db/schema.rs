@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS recording_chunks (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id    TEXT    NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     chunk_idx INTEGER NOT NULL,
-    file_path TEXT    NOT NULL
+    file_path TEXT    NOT NULL,
+    transcribed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS segments (

@@ -404,6 +404,27 @@ pub fn get_recording_chunks(conn: &Connection, job_id: &str) -> Result<Vec<(u32,
     rows.collect()
 }
 
+/// Mark a chunk as handed to the live transcriber so a later catch-up skips it.
+pub fn mark_chunk_dispatched(conn: &Connection, job_id: &str, file_path: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE recording_chunks SET transcribed = 1 WHERE job_id = ?1 AND file_path = ?2",
+        params![job_id, file_path],
+    )?;
+    Ok(())
+}
+
+/// Chunks of a recording not yet sent to live transcription, oldest first.
+pub fn get_undispatched_chunks(conn: &Connection, job_id: &str) -> Result<Vec<(u32, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT chunk_idx, file_path FROM recording_chunks
+         WHERE job_id = ?1 AND transcribed = 0 ORDER BY chunk_idx",
+    )?;
+    let rows = stmt.query_map(params![job_id], |row| {
+        Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.collect()
+}
+
 pub fn delete_recording_chunks(conn: &Connection, job_id: &str) -> Result<()> {
     conn.execute("DELETE FROM recording_chunks WHERE job_id = ?1", params![job_id])?;
     Ok(())
@@ -444,25 +465,6 @@ pub fn insert_segment(conn: &Connection, seg: &Segment) -> Result<()> {
     Ok(())
 }
 
-pub fn insert_segments_batch(conn: &Connection, segments: &[Segment]) -> Result<()> {
-    if segments.is_empty() { return Ok(()); }
-    let tx = conn.unchecked_transaction()?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for seg in segments {
-            stmt.execute(params![
-                seg.job_id, seg.idx, seg.start, seg.end,
-                seg.text, seg.corrected_text, seg.suspect as i32
-            ])?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
 pub fn set_segment_text(conn: &Connection, segment_id: i64, text: Option<String>) -> Result<()> {
     conn.execute(
         "UPDATE segments SET corrected_text = ?1, corrected_by = CASE WHEN ?1 IS NULL THEN NULL ELSE 'user' END WHERE id = ?2",
@@ -500,10 +502,34 @@ pub fn update_segment_correction(conn: &Connection, job_id: &str, start_idx: i64
     Ok(())
 }
 
+/// Append segments to a job, assigning `idx` here as MAX(idx)+1 so numbering stays
+/// continuous across live chunks. The worker's own idx is deliberately ignored: it
+/// restarted from 0 for every live chunk and produced duplicate idx values.
+pub fn append_segments(conn: &Connection, segments: &[Segment]) -> Result<()> {
+    if segments.is_empty() { return Ok(()); }
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect)
+             VALUES (?1,
+                     (SELECT COALESCE(MAX(idx) + 1, 0) FROM segments WHERE job_id = ?1),
+                     ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for seg in segments {
+            stmt.execute(params![
+                seg.job_id, seg.start, seg.end,
+                seg.text, seg.corrected_text, seg.suspect as i32
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn get_segments(conn: &Connection, job_id: &str) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
         "SELECT id, job_id, idx, start, end, text, corrected_text, suspect
-         FROM segments WHERE job_id = ?1 ORDER BY idx",
+         FROM segments WHERE job_id = ?1 ORDER BY idx, id",
     )?;
     let rows = stmt.query_map(params![job_id], |row| {
         Ok(Segment {
@@ -520,12 +546,14 @@ pub fn get_segments(conn: &Connection, job_id: &str) -> Result<Vec<Segment>> {
     rows.collect()
 }
 
-pub fn get_segments_since(conn: &Connection, job_id: &str, min_idx: i64) -> Result<Vec<Segment>> {
+/// Segments inserted after `after_id` (the row id, not idx). Row ids are strictly
+/// increasing per insert, so this is a safe cursor for incremental UI updates.
+pub fn get_segments_after_id(conn: &Connection, job_id: &str, after_id: i64) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
         "SELECT id, job_id, idx, start, end, text, corrected_text, suspect
-         FROM segments WHERE job_id = ?1 AND idx >= ?2 ORDER BY idx",
+         FROM segments WHERE job_id = ?1 AND id > ?2 ORDER BY id",
     )?;
-    let rows = stmt.query_map(params![job_id, min_idx], |row| {
+    let rows = stmt.query_map(params![job_id, after_id], |row| {
         Ok(Segment {
             id: row.get(0)?,
             job_id: row.get(1)?,
@@ -773,6 +801,51 @@ mod tests {
             notes: None,
             duration_secs: None,
         }
+    }
+
+    fn seg(job: &str, start: f64, text: &str) -> Segment {
+        Segment {
+            id: 0, job_id: job.into(), idx: 0, // idx from the worker is ignored on append
+            start, end: start + 1.0, text: text.into(), corrected_text: None, suspect: false,
+        }
+    }
+
+    #[test]
+    fn test_append_segments_idx_continuous_across_chunks() {
+        let db = setup();
+        insert_project(&db, &make_project("p-1")).unwrap();
+        insert_job(&db, &make_job("j-1", "p-1")).unwrap();
+        insert_project(&db, &make_project("p-2")).unwrap();
+        insert_job(&db, &make_job("j-2", "p-2")).unwrap();
+
+        // Each live chunk used to arrive with idx restarting at 0.
+        append_segments(&db, &[seg("j-1", 0.0, "a"), seg("j-1", 2.0, "b")]).unwrap();
+        append_segments(&db, &[seg("j-2", 0.0, "other")]).unwrap();
+        append_segments(&db, &[seg("j-1", 30.0, "c"), seg("j-1", 32.0, "d")]).unwrap();
+
+        let all = get_segments(&db, "j-1").unwrap();
+        let idxs: Vec<i64> = all.iter().map(|s| s.idx).collect();
+        assert_eq!(idxs, vec![0, 1, 2, 3]);
+        assert_eq!(get_segments(&db, "j-2").unwrap()[0].idx, 0);
+
+        // Cursor by row id returns only the newer rows.
+        let cursor = all[1].id;
+        let newer = get_segments_after_id(&db, "j-1", cursor).unwrap();
+        assert_eq!(newer.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), vec!["c", "d"]);
+    }
+
+    #[test]
+    fn test_undispatched_chunks_catch_up() {
+        let db = setup();
+        insert_project(&db, &make_project("p-1")).unwrap();
+        insert_job(&db, &make_job("j-1", "p-1")).unwrap();
+        for (i, p) in [(0u32, "/r/chunk_0.m4a"), (1, "/r/chunk_1.m4a"), (2, "/r/chunk_2.m4a")] {
+            insert_recording_chunk(&db, "j-1", i, p).unwrap();
+        }
+        mark_chunk_dispatched(&db, "j-1", "/r/chunk_1.m4a").unwrap();
+        let left = get_undispatched_chunks(&db, "j-1").unwrap();
+        assert_eq!(left, vec![(0, "/r/chunk_0.m4a".to_string()), (2, "/r/chunk_2.m4a".to_string())]);
+        assert!(get_undispatched_chunks(&db, "other").unwrap().is_empty());
     }
 
     #[test]

@@ -36,15 +36,20 @@ export const useTranscriptStore = create<TranscriptStore>((set, get) => ({
 
   clearSegments: () => set({ segments: [], activeIdx: -1 }),
 
-  // Fetch only segments added since the last known idx — avoids re-fetching
+  // Fetch only segments added after the last known row id — avoids re-fetching
   // the full list on every live recording chunk event.
   appendNewSegments: async () => {
     const { activeJobId, segments } = get();
     if (!activeJobId) return;
-    const lastIdx = segments.length > 0 ? segments[segments.length - 1].idx : -1;
-    const newSegs = await api.getSegmentsSince(activeJobId, lastIdx + 1);
+    const lastId = segments.reduce((m, s) => Math.max(m, s.id), 0);
+    const newSegs = await api.getSegmentsAfterId(activeJobId, lastId);
     if (newSegs.length > 0) {
-      set((s) => ({ segments: [...s.segments, ...newSegs] }));
+      // Concurrent calls can read the same cursor; drop rows already appended.
+      set((s) => {
+        const seen = new Set(s.segments.map((x) => x.id));
+        const fresh = newSegs.filter((x) => !seen.has(x.id));
+        return fresh.length ? { segments: [...s.segments, ...fresh] } : s;
+      });
     }
   },
 

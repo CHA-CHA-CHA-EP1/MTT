@@ -1,26 +1,34 @@
 from __future__ import annotations
 
+import json
 import os
+import queue
 import sys
 import threading
+import time
 from typing import Any
 
-import numpy as np
 from pydantic import TypeAdapter, ValidationError
 
 from corrector import Corrector
 from protocol import (
     CancelMessage,
     ErrorMessage,
+    FlushMessage,
     IncomingMessage,
     InitMessage,
     OutgoingMessage,
     ReadyMessage,
     TranscribeFileMessage,
 )
-from transcriber import transcribe_file
+from transcriber import StreamState, flush_stream, transcribe_file, transcribe_stream_chunk
 
 _adapter: TypeAdapter[Any] = TypeAdapter(IncomingMessage)
+
+# If the app never sends `flush` (UI navigated away, crash, bug), audio held back for
+# stitching would sit forever. Chunks arrive every ~30s while recording, so a job that
+# has been silent this long is finished: flush it ourselves.
+IDLE_FLUSH_SECS = float(os.environ.get("MTT_STREAM_IDLE_FLUSH_SECS", "90"))
 
 
 def _emit(msg: OutgoingMessage) -> None:
@@ -34,14 +42,15 @@ def _log(text: str) -> None:
 
 
 def _load_pathumma() -> Any:
-    import glob
     import nemo.collections.asr as nemo_asr
-    nemo_files = glob.glob(os.path.expanduser(
-        "~/.cache/torch/NeMo/**/Pathumma-parakeet-rnnt-th-0.6b/**/*.nemo"
-    ), recursive=True)
-    if nemo_files:
-        return nemo_asr.models.ASRModel.restore_from(nemo_files[0])
-    return nemo_asr.models.ASRModel.from_pretrained("nectec/Pathumma-parakeet-rnnt-th-0.6b")
+    from huggingface_hub import hf_hub_download
+    # NeMo 3.0 from_pretrained tries to restore from a pre-extracted dir and fails
+    # (missing model_config.yaml); download the .nemo archive and restore it directly.
+    nemo_path = hf_hub_download(
+        repo_id="nectec/Pathumma-parakeet-rnnt-th-0.6b",
+        filename="pathumma-asr-rnnt-0.6b.nemo",
+    )
+    return nemo_asr.models.ASRModel.restore_from(nemo_path)
 
 
 def main() -> None:
@@ -50,7 +59,65 @@ def main() -> None:
     corrector: Corrector | None = None
     active_jobs: dict[str, threading.Event] = {}
     active_threads: list[threading.Thread] = []
-    job_next_idx: dict[str, int] = {}
+
+    # Live chunks and flushes of a job must run strictly in arrival order (each one
+    # depends on the carry-over left by the previous), so they go through one FIFO queue.
+    stream_queue: queue.Queue = queue.Queue()
+    stream_states: dict[str, StreamState] = {}
+
+    def _idle_flush() -> None:
+        now = time.monotonic()
+        for jid, st in list(stream_states.items()):
+            if len(st.carry) == 0 or now - st.last_active < IDLE_FLUSH_SECS:
+                continue
+            if pathumma_model is None or vad_model is None:
+                continue
+            _log(f"idle flush job={jid}")
+            try:
+                # No Done: the job's status is not ours to change from a timer.
+                for out in flush_stream(jid, vad_model, pathumma_model, threading.Event(), st, emit_done=False):
+                    _emit(out)
+            except Exception as e:
+                _log(f"idle flush error: {e}")
+            stream_states.pop(jid, None)
+
+    def stream_loop() -> None:
+        while True:
+            try:
+                kind, msg, cancel_event = stream_queue.get(timeout=min(5.0, IDLE_FLUSH_SECS))
+            except queue.Empty:
+                _idle_flush()
+                continue
+            jid = msg.id
+            try:
+                state = stream_states.setdefault(jid, StreamState())
+                if pathumma_model is None or vad_model is None:
+                    _emit(ErrorMessage(id=jid, message="Pathumma not loaded"))
+                    continue
+                if kind == "chunk":
+                    gen = transcribe_stream_chunk(
+                        msg.file, jid, vad_model, pathumma_model, cancel_event,
+                        msg.chunk_offset_secs or 0.0, state,
+                    )
+                else:
+                    gen = flush_stream(jid, vad_model, pathumma_model, cancel_event, state)
+                terminal = None
+                for out in gen:
+                    _emit(out)
+                    t = getattr(out, "type", None)
+                    if t in ("cancelled", "error"):
+                        terminal = t
+                if terminal or kind == "flush":
+                    stream_states.pop(jid, None)
+            except Exception as e:  # never let the loop die
+                _log(f"stream error: {e}")
+                _emit(ErrorMessage(id=jid, message=str(e)))
+                stream_states.pop(jid, None)
+            finally:
+                active_jobs.pop(jid, None)
+                stream_queue.task_done()
+
+    threading.Thread(target=stream_loop, daemon=True).start()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -61,6 +128,13 @@ def main() -> None:
             msg = _adapter.validate_json(line)
         except ValidationError as e:
             _log(f"protocol error: {e}")
+            # Tell the app which job was affected; otherwise it waits for a reply forever.
+            try:
+                bad_id = json.loads(line).get("id")
+            except Exception:
+                bad_id = None
+            if isinstance(bad_id, str) and bad_id:
+                _emit(ErrorMessage(id=bad_id, message=f"worker rejected request: {e.errors()[0].get('msg', 'invalid')}"))
             continue
 
         if isinstance(msg, InitMessage):
@@ -86,45 +160,38 @@ def main() -> None:
             cancel_event = threading.Event()
             active_jobs[msg.id] = cancel_event
 
-            job_id = msg.id
-            file_path = msg.file
-            lang = msg.language
-            chunk_offset = msg.chunk_offset_secs or 0.0
-            is_stream = msg.mode == "stream"
-            start_idx = job_next_idx.get(job_id, 0) if is_stream else 0
+            if msg.mode == "stream":
+                stream_queue.put(("chunk", msg, cancel_event))
+                continue
 
-            def run(jid=job_id, fp=file_path, ce=cancel_event, lg=lang, co=chunk_offset, si=start_idx, stream=is_stream, pm=pathumma_model) -> None:
-                next_idx = si
-                terminal: str | None = None
-
+            def run(jid=msg.id, fp=msg.file, ce=cancel_event, lg=msg.language,
+                    co=msg.chunk_offset_secs or 0.0, pm=pathumma_model) -> None:
                 if pm is None:
                     _emit(ErrorMessage(id=jid, message="Pathumma not loaded"))
                     return
-
-                for out in transcribe_file(fp, jid, vad_model, pm, ce, lg, co, si):
+                for out in transcribe_file(fp, jid, vad_model, pm, ce, lg, co, 0):
                     _emit(out)
-                    if hasattr(out, "segments"):
-                        next_idx += len(out.segments)
-                    t = getattr(out, "type", None)
-                    if t in ("done", "cancelled", "error"):
-                        terminal = t
-
-                if stream:
-                    if terminal in ("done", "cancelled", "error"):
-                        job_next_idx.pop(jid, None)
-                    else:
-                        job_next_idx[jid] = next_idx
                 active_jobs.pop(jid, None)
 
             t = threading.Thread(target=run, daemon=True)
             t.start()
             active_threads.append(t)
 
+        elif isinstance(msg, FlushMessage):
+            if vad_model is None:
+                _log("received flush before init")
+                continue
+            cancel_event = threading.Event()
+            active_jobs[msg.id] = cancel_event
+            stream_queue.put(("flush", msg, cancel_event))
+
         elif isinstance(msg, CancelMessage):
             event = active_jobs.get(msg.id)
             if event:
                 event.set()
+            stream_states.pop(msg.id, None)
 
+    stream_queue.join()
     for t in active_threads:
         t.join()
 
