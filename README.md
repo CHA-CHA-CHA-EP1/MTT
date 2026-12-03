@@ -1,368 +1,138 @@
-# mtt — Meet-to-Text
+<h1 align="center">mtt</h1>
 
-Local-first desktop app for transcribing meeting videos and working with transcripts using AI.
+<p align="center">
+  <b>Meet-to-Text</b> — record a meeting window, watch the transcript appear as people talk,<br>
+  and turn it into notes and summaries. Transcription runs on your Mac.
+</p>
 
-Built with Tauri v2 · React · Rust · Python (mlx-whisper)
+<p align="center">
+  <img src="docs/media/hero.gif" alt="mtt recording a meeting with a live transcript next to it" width="860">
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#what-you-can-do">What you can do</a> ·
+  <a href="#good-to-know">Good to know</a> ·
+  <a href="TECHNICAL.md">Technical docs</a>
+</p>
 
 ---
 
-## Features
+## What you can do
 
-### Workspace Organization
-- **IDE-style layout**: Spaces (top-level workspaces), Folders (optional grouping), Meetings — navigate via sidebar tree
-- **Inbox**: new recordings/imports land here until organized
-- **Meeting rename**: double-click any meeting in the sidebar to rename
-- **Space picker**: create or switch workspaces from the sidebar header
+### Record any window
 
-### Live Recording
-- Record any window directly from the app (ScreenCaptureKit)
-- Two-step window picker — select window, preview screenshot, then start recording
-- **Two-pass transcription**: recording captures video+audio via `SCRecordingOutput`; after stop, Whisper transcribes the full file (Pass 2)
-- UI hides AI/edit features during recording; shows "Improving transcript quality..." overlay during Pass 2
-- Requires Screen Recording permission + Tauri app codesigned with `com.apple.security.screen-capture`
-- macOS 15+: full video+audio via `SCRecordingOutput`; macOS 13/14: audio-only fallback
-- **Crash resilience**: audio chunks persisted to DB; interrupted recordings auto-recover on next launch
+Pick the meeting window (Meet, Zoom, Teams, a browser tab, anything on screen), check the
+preview, optionally add your microphone, and start. Level meters show that sound is really being
+captured.
 
-### Transcription
-- Transcribe video files locally using mlx-whisper (Apple Silicon)
-- **Whisper model selector** — choose model (tiny/base/small/large) per job in Settings
-- VAD (Voice Activity Detection) via silero with tuned parameters for accurate speech chunking
-- **Global transcription status** — progress indicator visible from anywhere in the app
-- Inline segment editing — double-click to correct text
+<p align="center"><img src="docs/media/record-window.gif" alt="Choosing a window, previewing it and starting a recording" width="760"></p>
 
-### Transcript View
-- Resizable split panel: video player + transcript side by side
-- Segment scroll-highlight synced to video playback
-- Custom video controls: play/pause, skip ±10s, seek, volume, speed (0.5×–2×)
-- Closed Captions overlay with font size S/M/L
-- Full transcript view with copy to clipboard
-- Search transcript — full-text search with FTS5, click result to seek video
+### Read the transcript while the meeting is still going
 
-### AI Features (requires API key)
-| Feature | Description |
+Turn on **Live** and text appears within about half a minute of being spoken. Sentences are kept
+together, not cut at arbitrary points. Switch Live on late and it catches up on everything
+you've already recorded. Open another meeting or your notes and it keeps working in the
+background.
+
+<p align="center"><img src="docs/media/live-transcript.gif" alt="Live transcript filling in while recording, with progress shown on the Live button" width="760"></p>
+
+### A polished transcript when you stop
+
+When you stop, mtt transcribes the full recording again with the whole conversation in view,
+including your microphone, and swaps it in for the live draft. **Anything you edited by hand is
+kept.**
+
+<p align="center"><img src="docs/media/refine.gif" alt="After stopping: 'Refining transcript…' then the improved transcript appears" width="760"></p>
+
+### Watch, read and jump around
+
+Play the video next to the transcript. The current line follows playback; click any line to jump
+there. Captions can be overlaid on the video in three sizes, the video can be zoomed and panned,
+and the whole transcript (or just an SRT) can be copied in one click.
+
+<p align="center"><img src="docs/media/player-sync.gif" alt="Video player synced with the transcript, captions on, clicking a line to seek" width="760"></p>
+
+### Fix mistakes in place
+
+Hover over a line and click the pencil to correct it. Corrections are searchable, show up in captions and summaries,
+and survive the polish pass.
+
+<p align="center"><img src="docs/media/edit-segment.gif" alt="Clicking the pencil on a transcript line, typing a correction and saving" width="760"></p>
+
+### Search everything
+
+Press <kbd>⌘</kbd> <kbd>K</kbd> to search all your meetings, or search inside the one you're
+reading. Click a result to land on that moment in the video.
+
+<p align="center"><img src="docs/media/search.gif" alt="Command-K search across meetings and jumping to a result" width="760"></p>
+
+### Take notes beside the transcript
+
+A notes editor sits next to every meeting. Type `/ts` to drop in a timestamp of the current moment
+(click it later to jump back to that point in the video), and switch on Vim mode if you like it.
+
+<p align="center"><img src="docs/media/notes.gif" alt="Writing notes with a slash command and inserting a timestamp" width="760"></p>
+
+### Summaries, clean-ups and questions (optional AI)
+
+Bring your own key (Anthropic, OpenAI, or any OpenAI-compatible service such as a company
+gateway) and you can:
+
+| | |
 |---|---|
-| **✨ Summarize** | Summarize with preset prompts (General Summary / Action Items), streaming output, saved per job |
-| **🪄 Improve text** | Batch-correct all segments via LLM using ID-based matching, with optional custom instruction |
-| **💬 Chat** | Ask questions about the transcript in a streaming chat interface |
+| **Summarize** | Streaming summary using a preset or your own prompt, saved with the meeting |
+| **Improve text** | Fix transcription mistakes across the whole transcript; your own edits are never overwritten |
+| **Chat** | Ask questions about the meeting and get answers as they stream in |
 
-Supports **Anthropic**, **OpenAI**, and any **OpenAI-compatible** provider (LiteLLM, custom gateways).
+<p align="center"><img src="docs/media/ai.gif" alt="Generating a summary and asking a question about the meeting" width="760"></p>
 
----
+### Keep it organized
 
-## Architecture
+Workspaces, folders and meetings in a sidebar tree. Double-click to rename. Light and dark
+themes.
 
-### Overview
-
-```mermaid
-flowchart TD
-    subgraph UI["React UI (TypeScript · Vite · Tailwind v4 · Zustand)"]
-        direction TB
-        PP["ProjectsPage\n+ SettingsModal"]
-        LP["LibraryPage"]
-        TP["TranscriptPage\n(Player · SegmentList · Search\nWindowPickerModal)"]
-        SP["SummaryPanel"]
-        CP["CorrectionPanel"]
-        CH["ChatPanel"]
-    end
-
-    subgraph TAURI["Tauri v2 Core (Rust)"]
-        direction TB
-        CMD["Commands\nprojects · jobs · segments · recording\nsettings · summary · correction · chat"]
-        DB[("SQLite WAL\nprojects · jobs + summary\nsegments + FTS5")]
-        STORE[("tauri-plugin-store\nAI config JSON")]
-        WS["Worker Supervisor\n(stdin/stdout IPC)"]
-        RS["Recorder Supervisor\n(stdin/stdout IPC)"]
-        EV["Event Emitter\nworker:* · recorder:*\nsummary:* · chat:* · correction:*"]
-    end
-
-    subgraph REC["Swift Screen Recorder (sidecar)"]
-        direction TB
-        SCK["ScreenCaptureKit\nSCStream"]
-        SCRO["SCRecordingOutput\nrecording.mp4\n(video+audio, macOS 15+)"]
-        AW["AVAssetWriter\naudio-only AAC\nchunk_N.m4a"]
-    end
-
-    subgraph PY["Python Worker (sidecar · mlx-whisper)"]
-        direction TB
-        MAIN["main.py / mtt-worker binary\nmessage dispatcher"]
-        FF["ffmpeg\naudio extraction\n(mono · 16kHz · f32le)"]
-        VAD["Silero VAD\nspeech timestamps"]
-        WH["mlx_whisper\ntranscribe()"]
-        COR["corrector.py\nbatch text correction"]
-    end
-
-    subgraph AI["External AI APIs"]
-        ANT["Anthropic API\n/v1/messages (SSE)"]
-        OAI["OpenAI-compatible API\n/v1/chat/completions (SSE)"]
-    end
-
-    PP -->|invoke| CMD
-    LP -->|invoke| CMD
-    TP -->|invoke| CMD
-    SP -->|invoke| CMD
-    CP -->|invoke| CMD
-    CH -->|invoke| CMD
-
-    CMD <-->|read/write| DB
-    CMD <-->|read/write| STORE
-    CMD --> WS
-    CMD --> RS
-    CMD -->|HTTP reqwest streaming| AI
-    EV -->|listen events| UI
-
-    WS -->|stdin JSON| MAIN
-    MAIN -->|stdout JSON| WS
-    WS --> EV
-
-    RS -->|stdin JSON: start/stop/screenshot| SCK
-    SCK --> SCRO
-    SCK --> AW
-    AW -->|chunk_ready event| RS
-    SCRO -->|recording_stopped + file path| RS
-    RS --> EV
-    RS -->|TranscribeFile pass 2| WS
-
-    MAIN --> FF
-    FF -->|numpy f32 array| VAD
-    VAD -->|speech chunks| WH
-    WH -->|segments| COR
-    COR --> ANT
-```
-
-### Import File — Transcription Flow
-
-```mermaid
-sequenceDiagram
-    participant R as React UI
-    participant T as Tauri (Rust)
-    participant P as Python Worker
-
-    R->>T: invoke("create_job", {filePath})
-    T->>T: INSERT job (status=pending)
-    T->>P: stdin: TranscribeFile {id, file}
-
-    P->>P: ffmpeg → numpy audio
-    P->>P: Silero VAD → speech chunks
-    P-->>T: stdout: Total {count}
-
-    loop each chunk
-        P->>P: mlx_whisper.transcribe()
-        P-->>T: stdout: Chunk {index, segments[]}
-        T->>T: INSERT segments to DB
-        T-->>R: event: worker:chunk
-    end
-
-    P-->>T: stdout: Done
-    T->>T: UPDATE job status=done
-    T-->>R: event: worker:done
-```
-
-### Live Recording — Two-Pass Flow
-
-```mermaid
-sequenceDiagram
-    participant R as React UI
-    participant T as Tauri (Rust)
-    participant S as Screen Recorder (Swift)
-    participant P as Python Worker
-
-    R->>T: invoke("start_recording", {windowId})
-    T->>T: INSERT job (status=recording)
-    T->>S: stdin: start {id, windowId, outputDir}
-    S->>S: SCStream + SCRecordingOutput started
-    T-->>R: event: recorder:started
-
-    note over S: recording in progress...
-    S-->>T: chunk_ready {index, path}  (every 30s audio chunk)
-    T-->>R: event: recorder:chunk_ready
-
-    R->>T: invoke("stop_recording")
-    T->>S: stdin: stop {id}
-    S->>S: SCRecordingOutput finishes → recording.mp4
-    S-->>T: recording_stopped {file_path, duration}
-    T-->>R: event: recorder:stopped
-    T-->>R: event: recorder:refining
-
-    note over T,P: Pass 2 — Whisper full-file transcription
-    T->>P: stdin: TranscribeFile {id, file=recording.mp4}
-    P->>P: ffmpeg + VAD + mlx_whisper
-    loop each chunk
-        P-->>T: Chunk {segments[]}
-        T->>T: INSERT segments (replaces live segments)
-        T-->>R: event: worker:chunk
-    end
-    P-->>T: Done
-    T-->>R: event: worker:done
-```
-
-### AI Features Data Flow
-
-```mermaid
-sequenceDiagram
-    participant R as React UI
-    participant T as Tauri (Rust)
-    participant A as AI API (Anthropic/OpenAI)
-
-    note over R,A: Summary & Chat — streaming SSE
-
-    R->>T: invoke("generate_summary" | "chat_with_transcript")
-    T->>T: load transcript from DB (corrected_text or text)
-    T->>A: POST /v1/messages or /v1/chat/completions\n{stream: true, system: transcript context}
-    loop SSE stream
-        A-->>T: data: {delta.text / choices[0].delta.content}
-        T-->>R: event: summary:chunk / chat:chunk
-        R->>R: accumulate + render Markdown
-    end
-    A-->>T: [DONE]
-    T-->>R: event: summary:done / chat:done
-    T->>T: persist summary to jobs.summary (summary only)
-
-    note over R,A: Correction — batch non-streaming
-
-    R->>T: invoke("correct_transcript")
-    T->>T: load all segments, split into batches of 20
-    loop each batch
-        T->>A: POST /v1/messages\n[{"id": N, "text": "..."}]
-        A-->>T: {"corrections": [{"id": N, "corrected": "..."}]}
-        T->>T: UPDATE segments.corrected_text WHERE id=N
-        T-->>R: event: correction:progress {current, total}
-    end
-    T-->>R: event: correction:done {corrected_count}
-```
-
-### SQLite Schema
-
-```mermaid
-erDiagram
-    projects {
-        TEXT id PK
-        TEXT name
-        INTEGER created_at
-    }
-    jobs {
-        TEXT id PK
-        TEXT project_id FK
-        TEXT file_path
-        TEXT status
-        TEXT whisper_model
-        TEXT summary
-        INTEGER created_at
-    }
-    segments {
-        INTEGER id PK
-        TEXT job_id FK
-        INTEGER idx
-        REAL start
-        REAL end
-        TEXT text
-        TEXT corrected_text
-        INTEGER suspect
-    }
-    segments_fts {
-        TEXT text
-        TEXT corrected_text
-    }
-
-    projects ||--o{ jobs : "has"
-    jobs ||--o{ segments : "has"
-    segments ||--|| segments_fts : "synced via triggers"
-```
-
-## Installation (End Users)
-
-### Requirements
-- macOS 13+ Apple Silicon (macOS 15+ for full video recording)
-- `ffmpeg` — `brew install ffmpeg`
-
-### Steps
-1. Download `mtt_x.x.x.dmg` from [Releases](../../releases)
-2. Open the DMG and drag **mtt** to Applications
-3. Run once in Terminal to bypass Gatekeeper:
-   ```bash
-   xattr -cr /Applications/mtt.app
-   ```
-4. Open mtt → grant **Screen Recording** permission when prompted
-5. (Optional) Configure AI features in Settings ⚙️
+<p align="center"><img src="docs/media/organize.png" alt="Sidebar with workspaces, folders and meetings, in light and dark themes" width="760"></p>
 
 ---
 
-## Development Setup
+## Install
 
-### Prerequisites
-- macOS 13+ Apple Silicon
-- Rust, Node.js, pnpm, Swift (Xcode CLI tools), Python 3.11+, ffmpeg
+**You need:** a Mac with Apple Silicon (macOS 13 or later; macOS 15 or later records video, older
+versions record audio only) and `ffmpeg`:
 
 ```bash
 brew install ffmpeg
-xcode-select --install
 ```
 
-### Install
+1. Download the latest `mtt_x.x.x.dmg` from [Releases](../../releases).
+2. Open it and drag **mtt** into Applications.
+3. Run this once in Terminal so macOS lets the app open:
+   ```bash
+   xattr -cr /Applications/mtt.app
+   ```
+4. Open mtt and allow **Screen Recording** (and **Microphone**, if you want to record yourself).
+5. *(Optional)* Open Settings ⚙️ to connect an AI provider for summaries, text clean-up and chat.
 
-```bash
-make install   # Python venv + deps + screen-recorder binary
-pnpm install   # JS deps
-```
-
-### Dev
-
-```bash
-make dev       # builds + signs screen-recorder, then launches tauri dev
-```
-
-### Release Build
-
-Produces a self-contained `.dmg` (Python worker bundled via PyInstaller, no external Python needed):
-
-```bash
-make build-release
-# → src-tauri/target/release/bundle/dmg/mtt_0.0.1.dmg
-```
+The first time you transcribe, mtt downloads its speech model (about 2.4 GB), so you need to be
+online once. After that, transcription works offline.
 
 ---
 
-## AI Settings
+## Good to know
 
-Open Settings (⚙️ in Projects header) to configure:
-
-- **Provider**: Anthropic / OpenAI / Custom (LiteLLM, internal gateways)
-- **API Key**
-- **Base URL** (Custom only — e.g. `https://your-gateway.com/v1`)
-- **Model** — fetch available models with "Fetch models" button, or type manually
-- **Test Connection** — validates key and endpoint before use
-
----
-
-## Known Limitations
-
-- Thai segment splitting not supported (`word_timestamps` causes syllable-level tokenization issues with mlx-whisper)
-- Export (.srt / .txt) not yet implemented
-- CC settings (on/off, font size) do not persist across sessions
-- Live transcription during recording not yet implemented (real-time STT for Thai requires cloud API)
-- Live recording saves video on **macOS 15+** via `SCRecordingOutput`; macOS 13/14 is audio-only
-- DVR-style chunk playback during recording not yet implemented
+- **Private by default.** Your recordings and transcripts stay on your Mac. Transcript text is
+  sent only to the AI provider *you* configure, and only when you use an AI feature.
+- **Built for Thai meetings**, including English words mixed in. It uses a Thai speech model
+  (Pathumma), so other languages are not a goal at the moment.
+- **Crash-safe.** If the app closes while you're recording, it recovers the audio on the next
+  launch and you can re-transcribe it.
+- **Video needs macOS 15+.** On macOS 13 and 14 you still get the audio and the transcript.
+- **Export** is copy-to-clipboard (transcript or SRT) for now.
 
 ---
 
-## Known Issues
+## For developers
 
-### macOS 15 (Sequoia): VideoToolbox hardware encoder fails in subprocess context
-
-**Symptom:** `AVAssetWriter.append()` fails immediately with `AVFoundationErrorDomain/-11800` wrapping `NSOSStatusErrorDomain/-16122` (`kVTVideoEncoderMalfunctionErr`). Both video and audio appends fail, even though `startWriting()` returns true.
-
-**Root cause:** On macOS 15, the VideoToolbox HEVC/H.264 hardware encoder fails asynchronously immediately after `startWriting()` when called from a CLI subprocess (screen-recorder is spawned by the Tauri app with only `com.apple.security.screen-capture` entitlement). The writer transitions to `.failed` (status 3) before the first frame arrives, causing all subsequent appends to fail with the same error.
-
-**Things that do NOT fix it:** switching codec (H.264 ↔ HEVC), changing pixel format (BGRA → 420v), rounding dimensions to even numbers, adding compression properties (`AVVideoExpectedSourceFrameRateKey`, etc.).
-
-**Current fix (audio-only chunks):** Removed video input from `AVAssetWriter` entirely — no VT session, no async failure. AAC audio encoding works fine. The Whisper pipeline is unaffected since it only needs audio.
-
-**Video recording (macOS 15+):** `SCRecordingOutput` is used alongside the audio-only chunk pipeline. Apple's framework handles all encoding internally, bypassing VideoToolbox entirely. This produces a complete `recording.mp4` (video+audio) saved at the end of the recording. On macOS 13/14, the fallback is audio-only chunks concatenated with ffmpeg.
-
-**Architecture with SCRecordingOutput:**
-```
-SCStream
-  ├── SCRecordingOutput → recording.mp4     (video+audio — macOS 15+)
-  └── AudioHandler → AVAssetWriter → chunk_N.m4a  (audio-only; chunk_ready events)
-
-After stop → Rust: start_pass2 → Python: TranscribeFile → Whisper full-file transcription
-```
+Architecture, data flow, the live-transcription design, development setup and the release
+process are in [TECHNICAL.md](TECHNICAL.md).
