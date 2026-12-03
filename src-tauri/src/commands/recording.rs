@@ -6,30 +6,9 @@ use uuid::Uuid;
 
 use crate::db::queries::{self, Job};
 use crate::error::AppError;
+use crate::live::CHUNK_SECS;
 use crate::state::AppState;
 use crate::worker::recorder::RecorderCommand;
-
-/// Length of each recorded audio chunk. Chunk N starts at N * CHUNK_SECS.
-const CHUNK_SECS: u32 = 30;
-
-#[derive(serde::Serialize)]
-pub struct LiveChunk {
-    pub index: u32,
-    pub path: String,
-    pub offset: f64,
-}
-
-/// Chunks recorded so far that live transcription has not picked up yet.
-/// Lets Live be switched on mid-recording (or after the page was reopened) without
-/// leaving a gap in the transcript.
-#[tauri::command]
-pub fn get_pending_live_chunks(state: State<AppState>, job_id: String) -> Result<Vec<LiveChunk>, AppError> {
-    let conn = state.db.get()?;
-    Ok(queries::get_undispatched_chunks(&conn, &job_id)?
-        .into_iter()
-        .map(|(index, path)| LiveChunk { index, path, offset: (index * CHUNK_SECS) as f64 })
-        .collect())
-}
 
 #[tauri::command]
 pub fn list_windows(state: State<AppState>) -> Result<(), AppError> {

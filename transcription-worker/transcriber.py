@@ -13,9 +13,11 @@ import numpy as np
 
 from protocol import (
     CancelledMessage,
+    ChunkDoneMessage,
     ChunkMessage,
     DoneMessage,
     ErrorMessage,
+    FlushDoneMessage,
     OutgoingMessage,
     Segment,
     TotalMessage,
@@ -180,7 +182,7 @@ def _stream_process(
     pathumma_model,
     cancel_event: threading.Event,
     final: bool,
-    emit_done: bool = True,
+    done: str = "chunk",   # "chunk" | "flush" | "none"
 ) -> Generator[OutgoingMessage, None, None]:
     carry_len = len(state.carry)
     carry_start = state.carry_start
@@ -227,8 +229,10 @@ def _stream_process(
     yield ChunkMessage(id=job_id, index=state.chunk_count, base_idx=0, segments=segments)
     state.chunk_count += 1
     state.last_active = time.monotonic()
-    if emit_done:
-        yield DoneMessage(id=job_id)
+    if done == "chunk":
+        yield ChunkDoneMessage(id=job_id)
+    elif done == "flush":
+        yield FlushDoneMessage(id=job_id)
 
 
 def transcribe_stream_chunk(
@@ -243,7 +247,7 @@ def transcribe_stream_chunk(
     try:
         audio = _decode_audio(file)
         yield from _stream_process(
-            state, audio, chunk_offset_secs, job_id, vad_model, pathumma_model, cancel_event, final=False,
+            state, audio, chunk_offset_secs, job_id, vad_model, pathumma_model, cancel_event, final=False, done="chunk",
         )
     except subprocess.CalledProcessError as e:
         yield ErrorMessage(id=job_id, message="ffmpeg: " + (e.stderr.decode() if e.stderr else str(e)))
@@ -263,7 +267,8 @@ def flush_stream(
     try:
         yield from _stream_process(
             state, np.zeros(0, dtype=np.float32), state.carry_start, job_id,
-            vad_model, pathumma_model, cancel_event, final=True, emit_done=emit_done,
+            vad_model, pathumma_model, cancel_event, final=True,
+            done="flush" if emit_done else "none",
         )
     except Exception as e:
         yield ErrorMessage(id=job_id, message=str(e))

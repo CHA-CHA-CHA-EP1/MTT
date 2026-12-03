@@ -40,6 +40,10 @@ pub enum OutgoingMessage {
     Chunk { id: String, index: u32, base_idx: u32, segments: Vec<Segment> },
     Correction { id: String, start_idx: u32, texts: Vec<String> },
     Done { id: String },
+    /// A live chunk finished (distinct from `Done`, which ends a whole job).
+    ChunkDone { id: String },
+    /// The held-back tail of a live recording was transcribed.
+    FlushDone { id: String },
     Error { id: String, message: String },
     Cancelled { id: String },
 }

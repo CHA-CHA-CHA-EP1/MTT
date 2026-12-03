@@ -83,6 +83,19 @@ class DoneMessage(BaseModel):
     id: str
 
 
+class ChunkDoneMessage(BaseModel):
+    """A live chunk has been fully processed (its Chunk message was already sent).
+    Distinct from DoneMessage, which means a whole job finished."""
+    type: Literal["chunk_done"] = "chunk_done"
+    id: str
+
+
+class FlushDoneMessage(BaseModel):
+    """The tail held back for stitching has been transcribed (end of a live recording)."""
+    type: Literal["flush_done"] = "flush_done"
+    id: str
+
+
 class ErrorMessage(BaseModel):
     type: Literal["error"] = "error"
     id: str
@@ -100,6 +113,8 @@ OutgoingMessage = Union[
     ChunkMessage,
     CorrectionMessage,
     DoneMessage,
+    ChunkDoneMessage,
+    FlushDoneMessage,
     ErrorMessage,
     CancelledMessage,
 ]

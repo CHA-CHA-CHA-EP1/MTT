@@ -10,8 +10,9 @@ import { ThemeToggle } from "@/common/components/ThemeToggle";
 import { Player } from "./Player";
 import { DVRPlayer, DVRChunk } from "./DVRPlayer";
 import { cn, formatDuration } from "@/lib/utils";
-import { getJob, getAiConfig, updateSegment, searchSegmentsInJob, stopRecording, cancelJob, retranscribeJob, transcribeLiveChunk, flushLiveStream, getPendingLiveChunks, toggleMic, captureWindowScreenshot, Segment } from "@/lib/tauri";
+import { getJob, getAiConfig, updateSegment, searchSegmentsInJob, stopRecording, cancelJob, retranscribeJob, setLiveEnabled, toggleMic, captureWindowScreenshot, Segment } from "@/lib/tauri";
 import { ensureWorkerReady } from "@/lib/workerInit";
+import { useLiveStatus } from "./useLiveStatus";
 import { useWhisperStore } from "@/lib/whisperConfig";
 import { SummaryPanel } from "@/modules/summary/SummaryPanel";
 import { CorrectionPanel } from "@/modules/correction/CorrectionPanel";
@@ -200,105 +201,27 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
   const [retranscribeLang, setRetranscribeLang] = useState<"th" | "en" | "auto">("th");
   const [isRetranscribing, setIsRetranscribing] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
-  const [liveTranscribeEnabled, setLiveTranscribeEnabled] = useState(false);
-  const liveTranscribeEnabledRef = useRef(false);
-  const isWorkerBusyRef = useRef(false);
   const isLiveRecordingRef = useRef(false);
   const retranscribeLangRef = useRef<"th" | "en" | "auto">("th");
-  const pendingChunksRef = useRef<Array<{ path: string; offset: number }>>([]);
-  const [liveChunkPending, setLiveChunkPending] = useState(false);
-  // Set when recording stopped while live chunks were still queued/in flight: once the
-  // queue drains, the worker must be told to flush the audio it held back for stitching.
-  const needsFlushRef = useRef(false);
-  // Chunk paths already queued/sent in this view — guards against enqueuing one twice
-  // when a catch-up fetch races with a live chunk_ready event.
-  const queuedPathsRef = useRef<Set<string>>(new Set());
-  const [liveError, setLiveError] = useState<string | null>(null);
-  // If the worker never answers a dispatched chunk, don't wait forever.
-  const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clearWatchdog = useCallback(() => {
-    if (watchdogRef.current) { clearTimeout(watchdogRef.current); watchdogRef.current = null; }
-  }, []);
-  const armWatchdog = useCallback(() => {
-    clearWatchdog();
-    watchdogRef.current = setTimeout(() => {
-      watchdogRef.current = null;
-      console.error("live transcription: no reply from worker, giving up on in-flight request");
-      const msg = "Live transcription stopped responding";
-      isWorkerBusyRef.current = false;
-      pendingChunksRef.current = [];
-      queuedPathsRef.current.clear();
-      needsFlushRef.current = false;
-      setLiveChunkPending(false);
-      if (isLiveRecordingRef.current) {
-        // Recording keeps going; the user can re-enable Live (it catches up) or re-transcribe later.
-        setLiveTranscribeEnabled(false);
-        setLiveError(msg + " — recording continues");
-      } else {
-        setJobStatus("error");
-        setJobErrorMessage(msg + " — click Re-transcribe");
-      }
-    }, 90_000);
-  }, [clearWatchdog]);
   const jobIdRef = useRef<string | undefined>(jobId);
   useEffect(() => { jobIdRef.current = jobId; }, [jobId]);
 
-  // Drain next queued chunk (worker must be idle when called)
-  const drainNextChunk = useCallback(() => {
-    const jid = jobIdRef.current;
-    if (!jid) return;
-    const next = pendingChunksRef.current.shift();
-    if (!next) {
-      setLiveChunkPending(false);
-      return;
-    }
-    isWorkerBusyRef.current = true;
-    setLiveChunkPending(true);
-    loadWhisperModel()
-      .then((model) => ensureWorkerReady(model))
-      .then(() => transcribeLiveChunk(jid, next.path, next.offset, retranscribeLangRef.current))
-      .then(() => armWatchdog())
-      .catch((e) => {
-        console.error("live chunk transcribe error:", e);
-        isWorkerBusyRef.current = false;
-        // Try the next one so a single failure doesn't stall the queue.
-        drainNextChunk();
-      });
-  }, [loadWhisperModel, armWatchdog]);
-
-  // Tell the worker the recording is over so it transcribes the held-back tail.
-  const sendFlush = useCallback(() => {
-    const jid = jobIdRef.current;
-    if (!jid) return;
-    isWorkerBusyRef.current = true;
-    setLiveChunkPending(true);
-    flushLiveStream(jid).then(() => armWatchdog()).catch((e) => {
-      console.error("flush live stream error:", e);
-      isWorkerBusyRef.current = false;
-      setLiveChunkPending(false);
-      setJobStatus("done");
-    });
-  }, [armWatchdog]);
-
-  // Switching Live on mid-recording (or reopening the page) must not leave a gap:
-  // pick up every chunk recorded so far that was never sent to the transcriber.
-  useEffect(() => {
-    if (!liveTranscribeEnabled || !jobId || !isLiveRecording) return;
-    let cancelled = false;
-    setLiveError(null);
-    getPendingLiveChunks(jobId).then((chunks) => {
-      if (cancelled) return;
-      for (const c of chunks) {
-        if (queuedPathsRef.current.has(c.path)) continue;
-        queuedPathsRef.current.add(c.path);
-        pendingChunksRef.current.push({ path: c.path, offset: c.offset });
-      }
-      // Chunks must reach the worker in time order (it stitches across boundaries).
-      pendingChunksRef.current.sort((a, b) => a.offset - b.offset);
-      if (!isWorkerBusyRef.current) drainNextChunk();
-    }).catch((e) => console.error("catch-up of live chunks failed:", e));
-    return () => { cancelled = true; };
-  }, [liveTranscribeEnabled, jobId, isLiveRecording, drainNextChunk]);
+  // Live transcription is owned by the backend, which keeps going whichever page is open
+  // (recording, another meeting, notes…). This view only reads its status and toggles it.
+  const live = useLiveStatus(jobId);
+  const liveTranscribeEnabled = live?.enabled ?? false;
+  const liveBusy = !!live && live.enabled && (live.queued > 0 || live.state === "finishing");
+  const liveError = live?.error ?? null;
+  const liveProgress = live && live.enabled && live.recorded_secs > 0
+    ? `transcribed ${formatDuration(Math.floor(live.processed_secs))} of ${formatDuration(Math.floor(live.recorded_secs))}`
+    : "";
+  const liveEnabledRef = useRef(false);
+  useEffect(() => { liveEnabledRef.current = liveTranscribeEnabled; }, [liveTranscribeEnabled]);
+  const toggleLive = useCallback(() => {
+    if (!jobId) return;
+    setLiveEnabled(jobId, !liveTranscribeEnabled, retranscribeLangRef.current)
+      .catch((e) => console.error("toggle live transcription failed:", e));
+  }, [jobId, liveTranscribeEnabled]);
 
   // Live window preview
   const recordingWindowId = useRecordingStore((s) => s.windowId);
@@ -355,7 +278,6 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
 
   useEffect(() => {
     if (!jobId) return;
-    queuedPathsRef.current.clear();
     load(jobId);
     getJob(jobId).then((job) => {
       setJobStatus(job.status);
@@ -390,7 +312,6 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     return () => { if (elapsedIntervalRef.current) clearInterval(elapsedIntervalRef.current); };
   }, [isLiveRecording]);
 
-  useEffect(() => { liveTranscribeEnabledRef.current = liveTranscribeEnabled; }, [liveTranscribeEnabled]);
   useEffect(() => { isLiveRecordingRef.current = isLiveRecording; }, [isLiveRecording]);
   useEffect(() => { retranscribeLangRef.current = retranscribeLang; }, [retranscribeLang]);
 
@@ -407,26 +328,12 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
       setMicLevel(0);
       setSystemLevel(0);
       if (ev.payload.file_path) setVideoSrc(convertFileSrc(ev.payload.file_path));
-      // Live mode: job is already "running" → will auto-transition to "done" via worker:done
-      // Non-live mode: show Transcribe button
-      if (!liveTranscribeEnabledRef.current) {
-        setJobStatus("pending");
-      } else {
-        // Live mode: after the last queued chunk finishes, flush the stitched tail.
-        needsFlushRef.current = true;
-        if (!isWorkerBusyRef.current) {
-          if (pendingChunksRef.current.length > 0) {
-            // Final chunks may have arrived while worker was busy — drain now.
-            drainNextChunk();
-          } else {
-            needsFlushRef.current = false;
-            sendFlush();
-          }
-        }
-      }
+      // Live on: the backend keeps transcribing the rest and reports "done" via live:status.
+      // Live off: show the Transcribe button.
+      setJobStatus(liveEnabledRef.current ? "running" : "pending");
     });
     return () => { unlisten.then((fn) => fn()); };
-  }, [jobId, drainNextChunk, sendFlush]);
+  }, [jobId]);
 
   // Listen for audio level updates during live recording
   useEffect(() => {
@@ -446,8 +353,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
   }, [jobId]);
 
   // Collect chunk file paths during live recording for DVR playback.
-  // Queues every chunk when live transcribe is on — the queue drains sequentially
-  // via onDone/onError, so no chunks are dropped even when the worker is busy.
+  // (Transcribing them is the backend's job — see useLiveStatus.)
   useEffect(() => {
     if (!jobId) return;
     const unlisten = listen<{ id: string; index: number; path: string; offset: number }>("recorder:chunk_ready", (ev) => {
@@ -457,15 +363,27 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
         next[ev.payload.index] = { path: convertFileSrc(ev.payload.path), offset: ev.payload.offset };
         return next;
       });
-      if (!liveTranscribeEnabledRef.current) return;
-      if (queuedPathsRef.current.has(ev.payload.path)) return;
-      queuedPathsRef.current.add(ev.payload.path);
-      pendingChunksRef.current.push({ path: ev.payload.path, offset: ev.payload.offset });
-      pendingChunksRef.current.sort((a, b) => a.offset - b.offset);
-      if (!isWorkerBusyRef.current) drainNextChunk();
     });
     return () => { unlisten.then((fn) => fn()); };
-  }, [jobId, drainNextChunk]);
+  }, [jobId]);
+
+  // New segments from live transcription.
+  useEffect(() => {
+    if (!jobId) return;
+    const unlisten = listen<{ id: string }>("live:segments", (ev) => {
+      if (ev.payload.id === jobIdRef.current) appendNewSegments();
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, [jobId, appendNewSegments]);
+
+  // Live transcription finished (after Stop): the job is complete.
+  useEffect(() => {
+    if (live?.state === "done" && !isLiveRecordingRef.current) {
+      setIsRefining(false);
+      setIsRetranscribing(false);
+      setJobStatus("done");
+    }
+  }, [live?.state]);
 
   // Listen for Pass 2 starting → clear draft segments, show refining state
   useEffect(() => {
@@ -482,43 +400,12 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     onChunk: ({ id }) => { if (id === jobIdRef.current) appendNewSegments(); },
     onDone: ({ id }) => {
       if (id !== jobIdRef.current) return;
-      clearWatchdog();
-      setLiveError(null);
-      isWorkerBusyRef.current = false;
-      if (isLiveRecordingRef.current || pendingChunksRef.current.length > 0) {
-        // Live mode: drain next queued chunk (keeps status as "recording")
-        drainNextChunk();
-        return;
-      }
-      if (needsFlushRef.current) {
-        // Queue is empty after stop — flush the held-back tail; its done finishes the job.
-        needsFlushRef.current = false;
-        sendFlush();
-        return;
-      }
-      setLiveChunkPending(false);
       setIsRefining(false);
       setIsRetranscribing(false);
       setJobStatus("done");
     },
     onError: ({ id, message }) => {
       if (id !== jobIdRef.current) return;
-      clearWatchdog();
-      isWorkerBusyRef.current = false;
-      // A single bad chunk must not turn the whole recording into an error, nor stall the queue.
-      if (isLiveRecordingRef.current || pendingChunksRef.current.length > 0) {
-        setLiveError(message);
-        drainNextChunk();
-        return;
-      }
-      if (needsFlushRef.current) {
-        // Recording already stopped and the queue is empty: still flush so the job can finish.
-        setLiveError(message);
-        needsFlushRef.current = false;
-        sendFlush();
-        return;
-      }
-      setLiveChunkPending(false);
       setIsRefining(false);
       setIsRetranscribing(false);
       setJobStatus("error");
@@ -526,27 +413,15 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     },
     onCancelled: ({ id }) => {
       if (id !== jobIdRef.current) return;
-      clearWatchdog();
-      isWorkerBusyRef.current = false;
-      pendingChunksRef.current = [];
-      queuedPathsRef.current.clear();
-      needsFlushRef.current = false;
-      setLiveChunkPending(false);
       setIsCancelling(false);
       setIsRetranscribing(false);
       setJobStatus("cancelled");
     },
   });
 
-  // Reset worker-busy state and drain the queue when Python crashes/respawns.
+  // Offline transcription dies with the worker (live recovers on its own, backend-side).
   useEffect(() => {
     const unlisten = listen("worker:crashed", () => {
-      clearWatchdog();
-      isWorkerBusyRef.current = false;
-      pendingChunksRef.current = [];
-      queuedPathsRef.current.clear();
-      needsFlushRef.current = false;
-      setLiveChunkPending(false);
       setIsRetranscribing(false);
       setIsRefining(false);
     });
@@ -607,9 +482,6 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
   const handleCancel = useCallback(() => {
     if (!jobId || isCancelling) return;
     setIsCancelling(true);
-    // Drop anything still queued locally so no new chunk is dispatched after
-    // cancellation. onCancelled will clear worker-busy state for us.
-    pendingChunksRef.current = [];
     cancelJob(jobId).catch(console.error);
   }, [jobId, isCancelling]);
 
@@ -744,19 +616,19 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                 </span>
               )}
               <button
-                onClick={() => setLiveTranscribeEnabled((v) => !v)}
+                onClick={toggleLive}
                 className={cn(
                   "flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
                   liveTranscribeEnabled
                     ? "border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400"
                     : "text-muted-foreground hover:bg-accent"
                 )}
-                title={liveTranscribeEnabled ? "Live transcription on — click to disable" : "Enable live transcription"}
+                title={liveTranscribeEnabled ? `Live transcription on${liveProgress ? ` — ${liveProgress}` : ""} — click to disable` : "Enable live transcription"}
               >
-                {liveTranscribeEnabled && liveChunkPending
+                {liveBusy
                   ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   : <Captions className="h-3.5 w-3.5" />}
-                {liveTranscribeEnabled && liveChunkPending ? "Transcribing…" : "Live"}
+                {liveTranscribeEnabled && live?.state === "behind" ? "Catching up…" : liveBusy ? "Transcribing…" : "Live"}
               </button>
               <button
                 onClick={handleStopRecording}
@@ -770,7 +642,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
               </button>
             </>
           )}
-          {(jobStatus === "running" || liveChunkPending) && !isLiveRecording && (
+          {(jobStatus === "running" || liveBusy) && !isLiveRecording && (
             <button
               onClick={handleCancel}
               disabled={isCancelling}
@@ -982,7 +854,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                     <span className="tabular-nums text-sm font-medium text-white">{formatDuration(recordingElapsed)}</span>
                   </div>
                   <button
-                    onClick={() => setLiveTranscribeEnabled((v) => !v)}
+                    onClick={toggleLive}
                     className={cn(
                       "flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium backdrop-blur-sm transition-colors",
                       liveTranscribeEnabled

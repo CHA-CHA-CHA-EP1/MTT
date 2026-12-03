@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod live;
 pub mod state;
 pub mod worker;
 
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 use crate::db::{queries, DbPool, new_pool};
+use crate::live::LiveManager;
 use crate::state::AppState;
 use crate::worker::recorder::{RecorderEvent, RecorderWorker};
 use crate::worker::{protocol::OutgoingMessage, Worker};
@@ -82,6 +84,11 @@ pub fn run() {
                 }
             };
 
+            let live = LiveManager::new(app_handle.clone(), db.clone());
+            let live_msg = Arc::clone(&live);
+            let live_crash = Arc::clone(&live);
+            let live_rec = Arc::clone(&live);
+
             let db_for_worker = db.clone();
             let app_handle_w = app_handle.clone();
             let db_crash = db.clone();
@@ -92,10 +99,11 @@ pub fn run() {
                 worker_bin.to_str().unwrap(),
                 &worker_args_ref,
                 Arc::new(move |msg| {
-                    handle_worker_message(&app_handle_w, &db_for_worker, msg);
+                    handle_worker_message(&app_handle_w, &db_for_worker, &live_msg, msg);
                 }),
                 Arc::new(move || {
                     app_crash.emit("worker:crashed", ()).ok();
+                    live_crash.on_worker_crash();
                     if let Ok(conn) = db_crash.get() {
                         queries::reset_transcription_jobs_to_error(&conn).ok();
                     }
@@ -114,7 +122,7 @@ pub fn run() {
                 match RecorderWorker::spawn(
                     recorder_bin.to_str().unwrap(),
                     Arc::new(move |ev| {
-                        handle_recorder_event(&app_handle_rec, &db_for_rec, ev);
+                        handle_recorder_event(&app_handle_rec, &db_for_rec, &live_rec, ev);
                     }),
                 ) {
                     Ok(rw) => Some(rw),
@@ -128,9 +136,14 @@ pub fn run() {
                 None
             };
 
+            let worker = Arc::new(worker);
+            live.attach_worker(Arc::clone(&worker));
+            live.spawn_ticker();
+
             app.manage(AppState {
                 db,
                 worker,
+                live,
                 recorder,
                 ai_cancels: Arc::new(Mutex::new(HashMap::new())),
             });
@@ -157,9 +170,8 @@ pub fn run() {
             commands::jobs::create_job,
             commands::jobs::cancel_job,
             commands::jobs::retranscribe_job,
-            commands::jobs::transcribe_live_chunk,
-            commands::jobs::flush_live_stream,
-            commands::recording::get_pending_live_chunks,
+            commands::live::set_live_enabled,
+            commands::live::get_live_status,
             commands::jobs::delete_job,
             commands::jobs::list_jobs_by_project,
             commands::jobs::list_jobs_by_space,
@@ -329,8 +341,13 @@ fn cleanup_orphaned_tmp(db: &DbPool, app: &tauri::AppHandle) {
 fn handle_worker_message(
     app: &tauri::AppHandle,
     db: &DbPool,
+    live: &LiveManager,
     msg: OutgoingMessage,
 ) {
+    // Live-transcription bookkeeping (chunk/flush completion, errors of live requests).
+    if live.on_worker_message(&msg) {
+        return;
+    }
     match &msg {
         OutgoingMessage::Ready => {
             app.emit("worker:ready", ()).ok();
@@ -355,7 +372,14 @@ fn handle_worker_message(
                 }).collect();
                 queries::append_segments(&conn, &db_segs).ok();
             }
-            app.emit("worker:chunk", serde_json::json!({ "id": id, "index": index })).ok();
+            // Segments of a live job are announced separately so offline-job progress
+            // tracking (worker:chunk … worker:done) never waits for a `done` that live
+            // chunks don't send.
+            let event = if live.is_live_job(id) { "live:segments" } else { "worker:chunk" };
+            app.emit(event, serde_json::json!({ "id": id, "index": index })).ok();
+        }
+        OutgoingMessage::ChunkDone { .. } | OutgoingMessage::FlushDone { .. } => {
+            // Consumed by LiveManager above.
         }
         OutgoingMessage::Correction { id, start_idx, texts } => {
             if let Ok(conn) = db.get() {
@@ -429,6 +453,7 @@ fn mix_mic_if_available(recording_path: &str) -> String {
 fn handle_recorder_event(
     app: &tauri::AppHandle,
     db: &DbPool,
+    live: &LiveManager,
     ev: RecorderEvent,
 ) {
     match ev {
@@ -456,6 +481,7 @@ fn handle_recorder_event(
                 queries::insert_recording_chunk(&conn, &id, index, &path).ok();
             }
             app.emit("recorder:chunk_ready", serde_json::json!({ "id": id, "index": index, "path": path, "offset": offset })).ok();
+            live.on_chunk_ready(&id, index, &path);
         }
         RecorderEvent::RecordingStopped { id, file_path, duration } => {
             eprintln!("[recorder] RecordingStopped job={id} duration={duration}");
@@ -492,6 +518,9 @@ fn handle_recorder_event(
                 }
                 queries::update_job_status(&conn, &id, "pending").ok();
             }
+
+            // After the DB says "pending": if live is on it takes over (running → done).
+            live.on_recording_stopped(&id);
 
             let event_path = if !transcribe_path.is_empty() { &transcribe_path } else { &final_path };
             app.emit("recorder:stopped", serde_json::json!({

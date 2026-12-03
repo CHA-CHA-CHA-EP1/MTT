@@ -107,15 +107,24 @@ export const cancelJob = (id: string) =>
 export const retranscribeJob = (id: string, language: string) =>
   invoke<void>("retranscribe_job", { id, language });
 
-export const transcribeLiveChunk = (jobId: string, chunkPath: string, chunkOffsetSecs: number, language: string) =>
-  invoke<void>("transcribe_live_chunk", { jobId, chunkPath, chunkOffsetSecs, language });
+export interface LiveStatus {
+  job_id: string;
+  state: "off" | "live" | "behind" | "finishing" | "done";
+  enabled: boolean;
+  /** Audio recorded so far (end of the last finished chunk), seconds. */
+  recorded_secs: number;
+  /** Audio the transcriber has completed, seconds. */
+  processed_secs: number;
+  /** Chunks waiting plus the one in flight. */
+  queued: number;
+  error: string | null;
+}
 
-export interface LiveChunk { index: number; path: string; offset: number }
-export const getPendingLiveChunks = (jobId: string) =>
-  invoke<LiveChunk[]>("get_pending_live_chunks", { jobId });
+export const setLiveEnabled = (jobId: string, enabled: boolean, language: string) =>
+  invoke<void>("set_live_enabled", { jobId, enabled, language });
 
-export const flushLiveStream = (jobId: string) =>
-  invoke<void>("flush_live_stream", { jobId });
+export const getLiveStatus = (jobId: string) =>
+  invoke<LiveStatus>("get_live_status", { jobId });
 
 export const deleteJob = (id: string) =>
   invoke<void>("delete_job", { id });

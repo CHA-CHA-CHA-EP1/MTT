@@ -91,39 +91,6 @@ pub fn retranscribe_job(
 }
 
 #[tauri::command]
-pub fn transcribe_live_chunk(
-    state: State<AppState>,
-    job_id: String,
-    chunk_path: String,
-    chunk_offset_secs: f64,
-    language: String,
-) -> Result<(), AppError> {
-    if let Ok(conn) = state.db.get() {
-        conn.execute(
-            "UPDATE jobs SET status = 'running' WHERE id = ?1 AND status = 'recording'",
-            rusqlite::params![job_id],
-        ).ok();
-        queries::mark_chunk_dispatched(&conn, &job_id, &chunk_path).ok();
-    }
-    state.worker.send(&IncomingMessage::TranscribeFile {
-        id: job_id,
-        file: chunk_path,
-        mode: "stream".into(),
-        language,
-        chunk_offset_secs: Some(chunk_offset_secs),
-        engine: "pathumma".into(),
-    })?;
-    Ok(())
-}
-
-/// Call once after the last live chunk of a recording has finished transcribing.
-#[tauri::command]
-pub fn flush_live_stream(state: State<AppState>, job_id: String) -> Result<(), AppError> {
-    state.worker.send(&IncomingMessage::Flush { id: job_id })?;
-    Ok(())
-}
-
-#[tauri::command]
 pub fn delete_job(state: State<AppState>, id: String) -> Result<(), AppError> {
     let file_path = {
         let conn = state.db.get()?;

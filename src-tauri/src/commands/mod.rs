@@ -2,6 +2,7 @@ pub mod chat;
 pub mod correction;
 pub mod folders;
 pub mod jobs;
+pub mod live;
 pub mod notes;
 pub mod projects;
 pub mod recording;
