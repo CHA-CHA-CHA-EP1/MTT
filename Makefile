@@ -1,4 +1,5 @@
 PYTHON   := python3.12
+VERSION  := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -1)
 WORKER   := transcription-worker
 VENV     := $(WORKER)/.venv-py312
 PIP      := $(VENV)/bin/pip
@@ -115,8 +116,12 @@ build-release: install-worker install-recorder
 		--distpath ../src-tauri/binaries \
 		--workpath /tmp/mtt-pyinstaller \
 		--specpath /tmp/mtt-pyinstaller \
-		--collect-all mlx \
-		--collect-all mlx_whisper \
+		--collect-all nemo \
+		--collect-all silero_vad \
+		--collect-all lightning \
+		--collect-all pytorch_lightning \
+		--collect-all sentencepiece \
+		--collect-all librosa \
 		--clean --noconfirm
 	mv src-tauri/binaries/mtt-worker src-tauri/binaries/mtt-worker-aarch64-apple-darwin
 	@echo "→ Copying screen-recorder sidecar..."
@@ -134,8 +139,8 @@ build-release: install-worker install-recorder
 	echo "→ Repackaging DMG..."; \
 	dmg_dir=src-tauri/target/release/bundle/dmg; \
 	rm -f $$dmg_dir/*.dmg; \
-	hdiutil create -volname "mtt" -srcfolder "$$app" -ov -format UDZO "$$dmg_dir/mtt_0.0.1.dmg"; \
-	echo "✓ Done → $$dmg_dir/mtt_0.0.1.dmg"
+	hdiutil create -volname "mtt" -srcfolder "$$app" -ov -format UDZO "$$dmg_dir/mtt_$(VERSION).dmg"; \
+	echo "✓ Done → $$dmg_dir/mtt_$(VERSION).dmg"
 
 # --- Misc ---
 

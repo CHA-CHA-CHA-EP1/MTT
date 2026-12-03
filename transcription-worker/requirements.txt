@@ -1,5 +1,4 @@
 pydantic>=2.0
-mlx-whisper
 silero-vad
 anthropic
 numpy
