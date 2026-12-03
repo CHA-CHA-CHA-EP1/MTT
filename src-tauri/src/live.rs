@@ -32,6 +32,11 @@ const WATCHDOG_MS: u64 = 90_000;
 const FINISH_GRACE_MS: u64 = 2_000;
 /// Consecutive timeouts after which live is switched off for the job.
 const MAX_TIMEOUTS: u8 = 2;
+/// A refine pass is expected to run well above real time; give it half the recording's
+/// length plus this slack before giving up (the live draft stays in place either way).
+const REFINE_SLACK_MS: u64 = 5 * 60_000;
+/// Prefix of the synthetic worker job id used for a refine pass.
+pub const REFINE_PREFIX: &str = "refine:";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
@@ -57,6 +62,8 @@ pub enum LiveState {
     Behind,
     /// Recording stopped; transcribing the remaining chunks and the held-back tail.
     Finishing,
+    /// Re-transcribing the whole recording to replace the live draft.
+    Refining,
     /// Everything transcribed.
     Done,
 }
@@ -81,6 +88,10 @@ pub enum Action {
     SendChunk { job_id: String, chunk: Chunk, language: String },
     SendFlush { job_id: String },
     SetJobStatus { job_id: String, status: &'static str },
+    /// Re-transcribe the finished recording; results are staged, then swapped in.
+    StartRefine { job_id: String, language: String },
+    /// Throw away a refine pass that will not complete (and stop the worker on it).
+    DiscardRefine { job_id: String },
     Emit(LiveStatus),
 }
 
@@ -108,6 +119,10 @@ struct JobLive {
     /// A chunk was sent since the last flush, so the worker may be holding a tail.
     needs_flush: bool,
     finished: bool,
+    refining: bool,
+    refine_since: u64,
+    /// A refine pass already ran (or was skipped) for this job.
+    refined: bool,
     recorded_secs: f64,
     processed_secs: f64,
     error: Option<String>,
@@ -126,6 +141,9 @@ impl JobLive {
             in_flight: None,
             needs_flush: false,
             finished: false,
+            refining: false,
+            refine_since: 0,
+            refined: false,
             recorded_secs: 0.0,
             processed_secs: 0.0,
             error: None,
@@ -157,6 +175,8 @@ impl JobLive {
     fn status(&self, job_id: &str) -> LiveStatus {
         let state = if self.finished {
             LiveState::Done
+        } else if self.refining {
+            LiveState::Refining
         } else if self.stopped_at.is_some() && self.enabled {
             LiveState::Finishing
         } else if !self.enabled {
@@ -184,11 +204,13 @@ pub struct LiveCore {
     jobs: HashMap<String, JobLive>,
     worker_ready: bool,
     init_requested: bool,
+    /// Re-transcribe the whole recording after a live session to replace the draft.
+    pub refine: bool,
 }
 
 impl LiveCore {
     pub fn new() -> Self {
-        Self::default()
+        Self { refine: true, ..Self::default() }
     }
 
     pub fn status(&self, job_id: &str) -> LiveStatus {
@@ -203,16 +225,32 @@ impl LiveCore {
         self.jobs.contains_key(job_id)
     }
 
-    fn pump(worker_ready: bool, init_requested: &mut bool, job_id: &str, j: &mut JobLive, now: u64, out: &mut Vec<Action>) {
-        if !j.enabled || j.in_flight.is_some() || j.finished {
+    fn pump(
+        worker_ready: bool,
+        init_requested: &mut bool,
+        refine: bool,
+        job_id: &str,
+        j: &mut JobLive,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if !j.enabled || j.in_flight.is_some() || j.finished || j.refining {
             return;
         }
+        let settled = j.stopped_at.is_some_and(|t| now >= t + FINISH_GRACE_MS);
+        let refine_wanted = refine && !j.refined && j.processed_secs > 0.0;
+        // Only wait for the worker when there is something to ask of it; finishing a job
+        // (e.g. after a refine pass was abandoned because the worker died) needs no worker.
+        let needs_worker = !j.queue.is_empty() || (settled && (j.needs_flush || refine_wanted));
         if !worker_ready {
+            // Start loading the model as soon as live is on, so the first chunk isn't delayed.
             if !*init_requested {
                 *init_requested = true;
                 out.push(Action::SendInit);
             }
-            return;
+            if needs_worker {
+                return;
+            }
         }
         if let Some(c) = j.queue.pop_front() {
             j.in_flight = Some(InFlight { kind: Kind::Chunk(c.clone()), since: now });
@@ -220,7 +258,6 @@ impl LiveCore {
             out.push(Action::SendChunk { job_id: job_id.to_string(), chunk: c, language: j.language.clone() });
             return;
         }
-        let settled = j.stopped_at.is_some_and(|t| now >= t + FINISH_GRACE_MS);
         if !settled {
             return;
         }
@@ -228,6 +265,13 @@ impl LiveCore {
             j.needs_flush = false;
             j.in_flight = Some(InFlight { kind: Kind::Flush, since: now });
             out.push(Action::SendFlush { job_id: job_id.to_string() });
+            return;
+        }
+        // Something was transcribed live, so a full-context pass can improve on the draft.
+        if refine_wanted {
+            j.refining = true;
+            j.refine_since = now;
+            out.push(Action::StartRefine { job_id: job_id.to_string(), language: j.language.clone() });
             return;
         }
         j.finished = true;
@@ -241,9 +285,10 @@ impl LiveCore {
     {
         let mut out = Vec::new();
         let ready = self.worker_ready;
+        let refine = self.refine;
         let j = self.jobs.entry(job_id.to_string()).or_insert_with(JobLive::new);
         f(j, &mut out);
-        Self::pump(ready, &mut self.init_requested, job_id, j, now, &mut out);
+        Self::pump(ready, &mut self.init_requested, refine, job_id, j, now, &mut out);
         out.push(Action::Emit(j.status(job_id)));
         out
     }
@@ -327,6 +372,20 @@ impl LiveCore {
         (out, true)
     }
 
+    /// The refine pass ended. `error` is set when it failed; the live draft is kept then.
+    pub fn on_refine_finished(&mut self, job_id: &str, error: Option<String>, now: u64) -> Vec<Action> {
+        if !self.jobs.get(job_id).is_some_and(|j| j.refining) {
+            return vec![]; // stale
+        }
+        self.with_job(job_id, now, move |j, _| {
+            j.refining = false;
+            j.refined = true;
+            if error.is_some() {
+                j.error = error;
+            }
+        })
+    }
+
     /// The user cancelled the job while the worker was on it: stop live for the job
     /// (no more chunks, no final flush). The caller still records the job as cancelled.
     pub fn on_worker_cancelled(&mut self, job_id: &str, now: u64) -> Vec<Action> {
@@ -355,6 +414,12 @@ impl LiveCore {
         let ids: Vec<String> = self.jobs.keys().cloned().collect();
         let mut out = Vec::new();
         for id in ids {
+            if self.jobs[&id].refining {
+                // The refine pass died with the worker. Keep the live draft.
+                out.push(Action::DiscardRefine { job_id: id.clone() });
+                out.extend(self.on_refine_finished(&id, Some("Refinement was interrupted; kept the live transcript".into()), now));
+                continue;
+            }
             out.extend(self.with_job(&id, now, |j, _| match j.in_flight.take() {
                 Some(InFlight { kind: Kind::Chunk(c), .. }) => {
                     if j.retries < 1 {
@@ -402,6 +467,15 @@ impl LiveCore {
         let ids: Vec<String> = self.jobs.keys().cloned().collect();
         let mut out = Vec::new();
         for id in ids {
+            let j = &self.jobs[&id];
+            if j.refining {
+                let limit = REFINE_SLACK_MS + (j.recorded_secs * 500.0) as u64;
+                if now.saturating_sub(j.refine_since) >= limit {
+                    out.push(Action::DiscardRefine { job_id: id.clone() });
+                    out.extend(self.on_refine_finished(&id, Some("Refinement took too long; kept the live transcript".into()), now));
+                    continue;
+                }
+            }
             let before = self.jobs[&id].status(&id);
             let before_pending = self.jobs[&id].in_flight.is_some();
             let mut acts = self.with_job(&id, now, |j, _| {
@@ -512,6 +586,19 @@ impl LiveManager {
     /// Feed a worker message. Returns true if it was consumed (the caller must not also
     /// treat it as a regular job message).
     pub fn on_worker_message(&self, msg: &OutgoingMessage) -> bool {
+        // Messages of a refine pass carry a synthetic job id.
+        let refine_job = match msg {
+            OutgoingMessage::Total { id, .. }
+            | OutgoingMessage::Chunk { id, .. }
+            | OutgoingMessage::Done { id }
+            | OutgoingMessage::Error { id, .. }
+            | OutgoingMessage::Cancelled { id } => id.strip_prefix(REFINE_PREFIX),
+            _ => None,
+        };
+        if let Some(job_id) = refine_job {
+            self.on_refine_message(job_id, msg);
+            return true;
+        }
         match msg {
             OutgoingMessage::Ready => {
                 self.with_core(|c, now| c.on_worker_ready(now));
@@ -539,6 +626,57 @@ impl LiveManager {
                 handled
             }
             _ => false,
+        }
+    }
+
+    fn finish_refine(&self, job_id: &str, error: Option<String>) {
+        self.with_core(|c, now| c.on_refine_finished(job_id, error, now));
+    }
+
+    fn on_refine_message(&self, job_id: &str, msg: &OutgoingMessage) {
+        match msg {
+            OutgoingMessage::Chunk { segments, .. } => {
+                let rows: Vec<(f64, f64, String, bool)> = segments
+                    .iter()
+                    .map(|s| (s.start, s.end, s.text.clone(), s.suspect))
+                    .collect();
+                if let Ok(conn) = self.db.get() {
+                    queries::insert_refine_segments(&conn, job_id, &rows).ok();
+                }
+            }
+            OutgoingMessage::Done { .. } => {
+                let applied = self.db.get().map_err(|e| e.to_string()).and_then(|conn| {
+                    queries::apply_refined_segments(&conn, job_id).map_err(|e| e.to_string())
+                });
+                match applied {
+                    Ok((kept, inserted)) => {
+                        eprintln!("[live] refine applied job={job_id} kept_edits={kept} segments={inserted}");
+                        self.app.emit("refine:applied", serde_json::json!({ "id": job_id })).ok();
+                        self.finish_refine(job_id, None);
+                    }
+                    Err(e) => {
+                        eprintln!("[live] refine apply failed job={job_id}: {e}");
+                        self.clear_staging(job_id);
+                        self.finish_refine(job_id, Some(format!("Could not apply refinement: {e}")));
+                    }
+                }
+            }
+            OutgoingMessage::Error { message, .. } => {
+                eprintln!("[live] refine failed job={job_id}: {message}");
+                self.clear_staging(job_id);
+                self.finish_refine(job_id, Some(format!("Refinement failed: {message}")));
+            }
+            OutgoingMessage::Cancelled { .. } => {
+                self.clear_staging(job_id);
+                self.finish_refine(job_id, None); // the user's choice, not an error
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_staging(&self, job_id: &str) {
+        if let Ok(conn) = self.db.get() {
+            queries::clear_refine_segments(&conn, job_id).ok();
         }
     }
 
@@ -591,6 +729,44 @@ impl LiveManager {
                         self.with_core(|c, now| c.on_send_failed(&job_id, now));
                     }
                 }
+                Action::StartRefine { job_id, language } => {
+                    let file = self
+                        .db
+                        .get()
+                        .ok()
+                        .and_then(|c| queries::get_job(&c, &job_id).ok().flatten())
+                        .map(|j| j.file_path)
+                        .unwrap_or_default();
+                    if file.is_empty() {
+                        self.finish_refine(&job_id, Some("Recording file not found; kept the live transcript".into()));
+                        continue;
+                    }
+                    self.clear_staging(&job_id);
+                    let ok = self
+                        .worker
+                        .get()
+                        .map(|w| {
+                            w.send(&IncomingMessage::TranscribeFile {
+                                id: format!("{REFINE_PREFIX}{job_id}"),
+                                file,
+                                mode: "offline".into(),
+                                language,
+                                chunk_offset_secs: None,
+                                engine: "pathumma".into(),
+                            })
+                            .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !ok {
+                        self.finish_refine(&job_id, Some("Worker not available; kept the live transcript".into()));
+                    }
+                }
+                Action::DiscardRefine { job_id } => {
+                    self.clear_staging(&job_id);
+                    if let Some(w) = self.worker.get() {
+                        w.send(&IncomingMessage::Cancel { id: format!("{REFINE_PREFIX}{job_id}") }).ok();
+                    }
+                }
                 Action::SetJobStatus { job_id, status } => {
                     if let Ok(conn) = self.db.get() {
                         queries::update_job_status(&conn, &job_id, status).ok();
@@ -632,8 +808,10 @@ mod tests {
             .expect("status emitted")
     }
 
+    /// Core for the live-phase tests (refine has its own tests, see `refine_core`).
     fn ready_core() -> LiveCore {
         let mut c = LiveCore::new();
+        c.refine = false;
         c.on_worker_ready(0);
         c
     }
@@ -755,6 +933,84 @@ mod tests {
         assert_eq!(c.status("j").state, LiveState::Done);
         // Finished job: a later offline re-transcription error is not ours.
         assert!(!c.on_worker_error("j", "x", 6_000).1);
+    }
+
+    fn refine_core() -> LiveCore {
+        let mut c = LiveCore::new(); // refine on by default
+        c.on_worker_ready(0);
+        c
+    }
+
+    /// Drive a job to "stopped, everything flushed" and return the actions of the last step.
+    fn finish_live(c: &mut LiveCore) -> Vec<Action> {
+        c.set_enabled("j", true, "th", vec![], 0);
+        c.on_chunk_ready("j", ch(0), 1);
+        c.on_chunk_done("j", 2);
+        c.on_recording_stopped("j", 10);
+        assert!(has(&c.tick(2_100), &Action::SendFlush { job_id: "j".into() }));
+        c.on_flush_done("j", 2_200)
+    }
+
+    #[test]
+    fn refine_runs_after_flush_before_the_job_is_done() {
+        let mut c = refine_core();
+        let acts = finish_live(&mut c);
+        assert!(has(&acts, &Action::StartRefine { job_id: "j".into(), language: "th".into() }));
+        assert!(!has(&acts, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
+        assert_eq!(c.status("j").state, LiveState::Refining);
+        // Ticks do not start it twice or finish it.
+        assert!(c.tick(5_000).iter().all(|a| !matches!(a, Action::StartRefine { .. } | Action::SetJobStatus { .. })));
+        // Refinement applied -> now done.
+        let done = c.on_refine_finished("j", None, 6_000);
+        assert!(has(&done, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
+        assert_eq!(c.status("j").state, LiveState::Done);
+        // A stray second completion is ignored.
+        assert!(c.on_refine_finished("j", None, 7_000).is_empty());
+    }
+
+    #[test]
+    fn refine_failure_still_finishes_the_job_and_reports_it() {
+        let mut c = refine_core();
+        finish_live(&mut c);
+        let acts = c.on_refine_finished("j", Some("boom".into()), 6_000);
+        assert!(has(&acts, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
+        assert_eq!(c.status("j").error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn no_refine_when_nothing_was_transcribed_live_or_when_disabled() {
+        let mut c = refine_core();
+        c.set_enabled("j", true, "th", vec![], 0);
+        c.on_recording_stopped("j", 10);
+        let t = c.tick(3_000);
+        assert!(!t.iter().any(|a| matches!(a, Action::StartRefine { .. })));
+        assert!(has(&t, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
+
+        let mut c = refine_core();
+        c.refine = false;
+        let acts = finish_live(&mut c);
+        assert!(!acts.iter().any(|a| matches!(a, Action::StartRefine { .. })));
+        assert!(has(&acts, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
+    }
+
+    #[test]
+    fn refine_is_abandoned_if_the_worker_crashes() {
+        let mut c = refine_core();
+        finish_live(&mut c);
+        let acts = c.on_worker_crash(3_000);
+        assert!(has(&acts, &Action::DiscardRefine { job_id: "j".into() }));
+        assert!(has(&acts, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
+        assert!(c.status("j").error.is_some());
+    }
+
+    #[test]
+    fn refine_watchdog_gives_up_and_keeps_the_draft() {
+        let mut c = refine_core();
+        finish_live(&mut c); // recorded 30s -> limit = 5min + 15s
+        assert!(c.tick(2_300 + 100_000).iter().all(|a| !matches!(a, Action::DiscardRefine { .. })));
+        let t = c.tick(2_200 + 5 * 60_000 + 15_000);
+        assert!(has(&t, &Action::DiscardRefine { job_id: "j".into() }));
+        assert!(has(&t, &Action::SetJobStatus { job_id: "j".into(), status: "done" }));
     }
 
     #[test]

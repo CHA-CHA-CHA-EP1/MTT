@@ -52,6 +52,8 @@ pub fn create_job(
 
 #[tauri::command]
 pub fn cancel_job(state: State<AppState>, id: String) -> Result<(), AppError> {
+    // A live job may be in its refine pass, which runs under a derived worker job id.
+    state.worker.send(&IncomingMessage::Cancel { id: format!("{}{}", crate::live::REFINE_PREFIX, id) }).ok();
     state.worker.send(&IncomingMessage::Cancel { id })?;
     Ok(())
 }

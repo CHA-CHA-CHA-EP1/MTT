@@ -210,7 +210,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
   // (recording, another meeting, notes…). This view only reads its status and toggles it.
   const live = useLiveStatus(jobId);
   const liveTranscribeEnabled = live?.enabled ?? false;
-  const liveBusy = !!live && live.enabled && (live.queued > 0 || live.state === "finishing");
+  const liveBusy = !!live && live.enabled && (live.queued > 0 || live.state === "finishing" || live.state === "refining");
   const liveError = live?.error ?? null;
   const liveProgress = live && live.enabled && live.recorded_secs > 0
     ? `transcribed ${formatDuration(Math.floor(live.processed_secs))} of ${formatDuration(Math.floor(live.recorded_secs))}`
@@ -375,6 +375,15 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     });
     return () => { unlisten.then((fn) => fn()); };
   }, [jobId, appendNewSegments]);
+
+  // A refine pass replaced the live draft: show the new transcript.
+  useEffect(() => {
+    if (!jobId) return;
+    const unlisten = listen<{ id: string }>("refine:applied", (ev) => {
+      if (ev.payload.id === jobIdRef.current) reload();
+    });
+    return () => { unlisten.then((fn) => fn()); };
+  }, [jobId, reload]);
 
   // Live transcription finished (after Stop): the job is complete.
   useEffect(() => {
@@ -628,7 +637,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                 {liveBusy
                   ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   : <Captions className="h-3.5 w-3.5" />}
-                {liveTranscribeEnabled && live?.state === "behind" ? "Catching up…" : liveBusy ? "Transcribing…" : "Live"}
+                {live?.state === "refining" ? "Refining…" : liveTranscribeEnabled && live?.state === "behind" ? "Catching up…" : liveBusy ? "Transcribing…" : "Live"}
               </button>
               <button
                 onClick={handleStopRecording}
@@ -641,6 +650,11 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                 {isStopping ? "Stopping..." : `Stop ${formatDuration(recordingElapsed)}`}
               </button>
             </>
+          )}
+          {!isLiveRecording && (live?.state === "finishing" || live?.state === "refining") && (
+            <span className="text-xs text-muted-foreground">
+              {live.state === "refining" ? "Refining transcript…" : "Finishing live transcript…"}
+            </span>
           )}
           {(jobStatus === "running" || liveBusy) && !isLiveRecording && (
             <button

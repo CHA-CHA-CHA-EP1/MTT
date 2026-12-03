@@ -526,6 +526,95 @@ pub fn append_segments(conn: &Connection, segments: &[Segment]) -> Result<()> {
     Ok(())
 }
 
+pub fn clear_refine_segments(conn: &Connection, job_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM refine_segments WHERE job_id = ?1", params![job_id])?;
+    Ok(())
+}
+
+pub fn insert_refine_segments(conn: &Connection, job_id: &str, segments: &[(f64, f64, String, bool)]) -> Result<()> {
+    if segments.is_empty() { return Ok(()); }
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO refine_segments (job_id, start, end, text, suspect) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (start, end, text, suspect) in segments {
+            stmt.execute(params![job_id, start, end, text, *suspect as i32])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Swap a finished refine pass into `segments`, atomically.
+///
+/// Segments that carry a `corrected_text` (a user edit or an accepted AI correction) are
+/// kept as they are, and refined text overlapping one in time is dropped so the same
+/// speech never appears twice. Everything else (the live draft) is replaced. `idx` is
+/// renumbered by time. Returns `(kept, inserted)`.
+pub fn apply_refined_segments(conn: &Connection, job_id: &str) -> Result<(usize, usize)> {
+    // Overlap shorter than this is just boundary jitter between two transcriptions.
+    const OVERLAP_TOLERANCE: f64 = 0.5;
+
+    let tx = conn.unchecked_transaction()?;
+
+    let kept: Vec<(f64, f64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT start, end FROM segments WHERE job_id = ?1 AND corrected_text IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)))?;
+        rows.collect::<Result<_>>()?
+    };
+
+    let refined: Vec<(f64, f64, String, i32)> = {
+        let mut stmt = tx.prepare(
+            "SELECT start, end, text, suspect FROM refine_segments WHERE job_id = ?1 ORDER BY start, id",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| {
+            Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?, r.get::<_, i32>(3)?))
+        })?;
+        rows.collect::<Result<_>>()?
+    };
+
+    // An empty result must never wipe a transcript.
+    if refined.is_empty() {
+        tx.execute("DELETE FROM refine_segments WHERE job_id = ?1", params![job_id])?;
+        tx.commit()?;
+        return Ok((kept.len(), 0));
+    }
+
+    tx.execute("DELETE FROM segments WHERE job_id = ?1 AND corrected_text IS NULL", params![job_id])?;
+
+    let mut inserted = 0;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect)
+             VALUES (?1, 0, ?2, ?3, ?4, NULL, ?5)",
+        )?;
+        for (start, end, text, suspect) in &refined {
+            let overlaps_kept = kept.iter().any(|(ks, ke)| {
+                let overlap = end.min(*ke) - start.max(*ks);
+                overlap > OVERLAP_TOLERANCE
+            });
+            if overlaps_kept { continue; }
+            stmt.execute(params![job_id, start, end, text, suspect])?;
+            inserted += 1;
+        }
+    }
+
+    tx.execute(
+        "UPDATE segments SET idx = (
+             SELECT COUNT(*) FROM segments s2
+             WHERE s2.job_id = segments.job_id
+               AND (s2.start < segments.start OR (s2.start = segments.start AND s2.id < segments.id))
+         ) WHERE job_id = ?1",
+        params![job_id],
+    )?;
+    tx.execute("DELETE FROM refine_segments WHERE job_id = ?1", params![job_id])?;
+    tx.commit()?;
+    Ok((kept.len(), inserted))
+}
+
 pub fn get_segments(conn: &Connection, job_id: &str) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
         "SELECT id, job_id, idx, start, end, text, corrected_text, suspect
@@ -846,6 +935,64 @@ mod tests {
         let left = get_undispatched_chunks(&db, "j-1").unwrap();
         assert_eq!(left, vec![(0, "/r/chunk_0.m4a".to_string()), (2, "/r/chunk_2.m4a".to_string())]);
         assert!(get_undispatched_chunks(&db, "other").unwrap().is_empty());
+    }
+
+    fn draft(db: &Connection, job: &str, start: f64, end: f64, text: &str, corrected: Option<&str>) {
+        db.execute(
+            "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect) VALUES (?1, 0, ?2, ?3, ?4, ?5, 0)",
+            params![job, start, end, text, corrected],
+        ).unwrap();
+    }
+
+    #[test]
+    fn test_apply_refined_keeps_edits_and_replaces_draft() {
+        let db = setup();
+        insert_project(&db, &make_project("p-1")).unwrap();
+        insert_job(&db, &make_job("j-1", "p-1")).unwrap();
+        insert_project(&db, &make_project("p-2")).unwrap();
+        insert_job(&db, &make_job("j-2", "p-2")).unwrap();
+
+        // Live draft: one segment the user edited (10-20), the rest untouched.
+        draft(&db, "j-1", 0.0, 10.0, "draft a", None);
+        draft(&db, "j-1", 10.0, 20.0, "draft b", Some("USER EDIT b"));
+        draft(&db, "j-1", 20.0, 30.0, "draft c", None);
+        draft(&db, "j-2", 0.0, 5.0, "other job", None);
+
+        insert_refine_segments(&db, "j-1", &[
+            (0.0, 9.8, "refined a".into(), false),
+            (10.2, 19.9, "refined b".into(), false),   // overlaps the edited one -> dropped
+            (20.0, 28.0, "refined c".into(), false),
+            (28.0, 30.0, "refined d".into(), true),
+        ]).unwrap();
+
+        let (kept, inserted) = apply_refined_segments(&db, "j-1").unwrap();
+        assert_eq!((kept, inserted), (1, 3));
+
+        let segs = get_segments(&db, "j-1").unwrap();
+        let view: Vec<(i64, String)> = segs.iter()
+            .map(|s| (s.idx, s.corrected_text.clone().unwrap_or(s.text.clone()))).collect();
+        assert_eq!(view, vec![
+            (0, "refined a".to_string()),
+            (1, "USER EDIT b".to_string()),
+            (2, "refined c".to_string()),
+            (3, "refined d".to_string()),
+        ]);
+        assert!(segs[3].suspect);
+        // Other jobs untouched, staging emptied.
+        assert_eq!(get_segments(&db, "j-2").unwrap().len(), 1);
+        let left: i64 = db.query_row("SELECT COUNT(*) FROM refine_segments", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn test_apply_refined_empty_result_keeps_the_draft() {
+        let db = setup();
+        insert_project(&db, &make_project("p-1")).unwrap();
+        insert_job(&db, &make_job("j-1", "p-1")).unwrap();
+        draft(&db, "j-1", 0.0, 10.0, "draft a", None);
+        let (_, inserted) = apply_refined_segments(&db, "j-1").unwrap();
+        assert_eq!(inserted, 0);
+        assert_eq!(get_segments(&db, "j-1").unwrap().len(), 1, "draft must survive an empty refine");
     }
 
     #[test]

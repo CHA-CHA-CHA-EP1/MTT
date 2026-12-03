@@ -109,7 +109,7 @@ export const retranscribeJob = (id: string, language: string) =>
 
 export interface LiveStatus {
   job_id: string;
-  state: "off" | "live" | "behind" | "finishing" | "done";
+  state: "off" | "live" | "behind" | "finishing" | "refining" | "done";
   enabled: boolean;
   /** Audio recorded so far (end of the last finished chunk), seconds. */
   recorded_secs: number;

@@ -46,6 +46,17 @@ CREATE TABLE IF NOT EXISTS recording_chunks (
     transcribed INTEGER NOT NULL DEFAULT 0
 );
 
+-- Results of a refine pass wait here and are swapped into `segments` in one transaction,
+-- so the live draft stays visible until the better transcript is complete.
+CREATE TABLE IF NOT EXISTS refine_segments (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id  TEXT    NOT NULL,
+    start   REAL    NOT NULL,
+    end     REAL    NOT NULL,
+    text    TEXT    NOT NULL,
+    suspect INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS segments (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id         TEXT    NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,

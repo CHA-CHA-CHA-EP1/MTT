@@ -24,8 +24,10 @@ from protocol import (
 )
 
 SR = 16_000
-MAX_CHUNK = 28 * SR            # offline: max audio per model call
-STREAM_PACK = 15 * SR          # live: target max audio per segment (finer than offline)
+# Longest audio per model call = longest segment. Long enough to give the model context,
+# short enough to keep segments useful for seeking/subtitles (and far under its input
+# limit). Live and offline share it so a refine pass isn't coarser than the live draft.
+SEGMENT_PACK = 15 * SR
 # A trailing utterance is only "closed" once this much audio follows it. VAD already
 # pads segment ends by speech_pad_ms (300ms), so 0.5s here means ≥ 0.8s of real silence,
 # matching min_silence_duration_ms.
@@ -123,7 +125,7 @@ def transcribe_file(
 ) -> Generator[OutgoingMessage, None, None]:
     try:
         audio = _decode_audio(file)
-        chunks = _speech_groups(audio, vad_model, MAX_CHUNK)
+        chunks = _speech_groups(audio, vad_model, SEGMENT_PACK)
 
         yield TotalMessage(id=job_id, count=len(chunks))
 
@@ -197,7 +199,7 @@ def _stream_process(
             return carry_start + sample / SR
         return chunk_offset_secs + (sample - carry_len) / SR
 
-    groups = _speech_groups(combined, vad_model, STREAM_PACK) if len(combined) else []
+    groups = _speech_groups(combined, vad_model, SEGMENT_PACK) if len(combined) else []
 
     open_group = None
     if groups and not final and len(combined) - groups[-1][1] < CLOSE_SILENCE:
