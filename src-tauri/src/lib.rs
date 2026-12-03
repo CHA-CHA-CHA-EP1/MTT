@@ -519,15 +519,14 @@ fn handle_recorder_event(
                 queries::update_job_status(&conn, &id, "pending").ok();
             }
 
-            // After the DB says "pending": if live is on it takes over (running → done).
-            live.on_recording_stopped(&id);
-
             let event_path = if !transcribe_path.is_empty() { &transcribe_path } else { &final_path };
             app.emit("recorder:stopped", serde_json::json!({
                 "id": id,
                 "file_path": event_path,
                 "duration": duration,
             })).ok();
+            // After "stopped" (UI: pending): if live is on it takes over (running → done).
+            live.on_recording_stopped(&id);
         }
         RecorderEvent::Screenshot { path } => {
             app.emit("recorder:screenshot", serde_json::json!({ "path": path })).ok();

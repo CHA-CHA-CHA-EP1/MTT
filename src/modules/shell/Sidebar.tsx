@@ -10,6 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useJobStore } from "@/modules/library/jobStore";
 import { useFolderStore } from "@/modules/folders/folderStore";
 import { useWorkerEvents } from "@/common/hooks/useWorkerEvents";
+import type { LiveStatus } from "@/lib/tauri";
 import { useWhisperStore } from "@/lib/whisperConfig";
 import { useRecording } from "@/modules/recording/useRecording";
 import { WindowPickerModal } from "@/modules/recording/WindowPickerModal";
@@ -73,10 +74,18 @@ export function Sidebar({ spaceId, selectedJobId, onSelectJob }: SidebarProps) {
     const unlistenRecovery = listen("recovery:done", () => {
       fetchBySpace(spaceId);
     });
+    // Live transcription (including its final refine pass) reports through live:status,
+    // not worker:done, so mirror it here or the job's icon would never leave "running".
+    const unlistenLive = listen<LiveStatus>("live:status", (ev) => {
+      const { job_id, state } = ev.payload;
+      if (state === "done") updateStatus(job_id, "done");
+      else if (state === "finishing" || state === "refining") updateStatus(job_id, "running");
+    });
     return () => {
       unlisten.then(fn => fn());
       unlistenErr.then(fn => fn());
       unlistenRecovery.then(fn => fn());
+      unlistenLive.then(fn => fn());
     };
   }, [spaceId]);
 
