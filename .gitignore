@@ -45,3 +45,4 @@ tests/e2e/package.json
 tests/e2e/bun.lock
 
 ./exam_video/*
+transcription-worker/.venv*/

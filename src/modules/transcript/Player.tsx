@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import {
   Play, Pause, SkipBack, SkipForward,
-  Volume2, VolumeX, ChevronDown,
+  Volume2, VolumeX, ChevronDown, Mic,
 } from "lucide-react";
 import { cn, formatDuration } from "@/lib/utils";
 import { ZoomableContainer } from "@/common/components/ZoomableContainer";
@@ -18,9 +18,12 @@ interface PlayerProps {
   chunkOffset?: number;
   // DVR mode: called when user seeks via progress bar (absolute time)
   onAbsoluteSeek?: (absoluteTime: number) => void;
+  // Called once per src when the webview sees no audio track in the loaded media
+  onNoAudio?: () => void;
 }
 
-export function Player({ src, onTimeUpdate, onSeek, onEnded, totalDuration, chunkOffset = 0, onAbsoluteSeek }: PlayerProps) {
+export function Player({ src, onTimeUpdate, onSeek, onEnded, totalDuration, chunkOffset = 0, onAbsoluteSeek, onNoAudio }: PlayerProps) {
+  const noAudioChecked = useRef<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
 
@@ -32,6 +35,15 @@ export function Player({ src, onTimeUpdate, onSeek, onEnded, totalDuration, chun
   const [speed, setSpeed] = useState(1);
   const [showSpeeds, setShowSpeeds] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [audioOnly, setAudioOnly] = useState(false);
+  // Voice-only recordings have no picture. Only decide that once the media is loaded, and look at
+  // the video tracks too: HLS reports a 0x0 size until the first frames are known.
+  const syncAudioOnly = useCallback((v: HTMLVideoElement & { videoTracks?: { length: number } }) => {
+    if (v.readyState < 2) return;
+    const hasVideo = v.videoWidth > 0 || (v.videoTracks?.length ?? 0) > 0;
+    setAudioOnly(!hasVideo);
+  }, []);
+  useEffect(() => { setAudioOnly(false); }, [src]);
 
   // expose seekTo to parent
   useEffect(() => {
@@ -59,7 +71,8 @@ export function Player({ src, onTimeUpdate, onSeek, onEnded, totalDuration, chun
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
-    playing ? v.pause() : v.play();
+    // play() rejects (AbortError) when a seek/reload interrupts it; that is not an error for the user
+    if (playing) v.pause(); else v.play().catch(() => {});
   };
 
   const skip = (delta: number) => {
@@ -126,22 +139,43 @@ export function Player({ src, onTimeUpdate, onSeek, onEnded, totalDuration, chun
   return (
     <div className="flex h-full flex-col bg-black">
       {/* Video */}
-      <ZoomableContainer className="min-h-0 flex-1">
+      <ZoomableContainer className={audioOnly ? "hidden" : "min-h-0 flex-1"}>
         <video
           ref={videoRef}
           src={src ?? undefined}
-          className="max-h-full max-w-full"
+          className={audioOnly ? "hidden" : "max-h-full max-w-full"}
           onTimeUpdate={(e) => {
             const t = e.currentTarget.currentTime;
             if (!dragging) setCurrentTime(t);
             onTimeUpdate(t);
           }}
           onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+          onResize={(e) => syncAudioOnly(e.currentTarget)}
+          onCanPlay={(e) => syncAudioOnly(e.currentTarget)}
+          onLoadedData={(e) => {
+            const v = e.currentTarget as HTMLVideoElement & { audioTracks?: { length: number } };
+            syncAudioOnly(v);
+            setTimeout(() => syncAudioOnly(v), 800);
+            // WebKit silently drops the audio track of some long files; detect it so the app can react.
+            if (!onNoAudio || !src || noAudioChecked.current === src) return;
+            setTimeout(() => {
+              if (v.audioTracks && v.audioTracks.length === 0 && noAudioChecked.current !== src) {
+                noAudioChecked.current = src;
+                onNoAudio();
+              }
+            }, 1000);
+          }}
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => { setPlaying(false); onEnded?.(); }}
         />
       </ZoomableContainer>
+      {audioOnly && (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-white/60">
+          <Mic className={cn("h-14 w-14", playing && "animate-pulse text-white")} />
+          <span className="text-xs">Voice recording</span>
+        </div>
+      )}
 
       {/* Controls */}
       <div className="shrink-0 flex flex-col gap-2 bg-black/90 px-4 pb-3 pt-3">

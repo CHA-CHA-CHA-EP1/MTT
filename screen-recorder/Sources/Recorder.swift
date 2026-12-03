@@ -25,6 +25,16 @@ final class Recorder: NSObject {
     private var lastMicLevel: Float = 0
     private var lastLevelEmitTime: Date = .distantPast
 
+    // voice-only mode: chunks are cut by sample count from the mic tap
+    private var micOnly = false
+    private var micConverter: AVAudioConverter?
+    private var micOutFormat: AVAudioFormat?
+    private var micChunkFile: AVAudioFile?
+    private var micChunkFrames: Int64 = 0
+    private var micChunkTarget: Int64 = 0
+    private var micTotalFrames: Int64 = 0
+    private static let micOnlyRate: Double = 32_000
+
     // audio chunk writer state (guarded by lock)
     private var writer: AVAssetWriter?
     private var audioInput: AVAssetWriterInput?
@@ -122,6 +132,14 @@ final class Recorder: NSObject {
     }
 
     func stop(id: String) async {
+        if micOnly {
+            guard isActive else { emitStoppedIfNeeded(filePath: "", duration: 0); return }
+            isActive = false
+            stopMicRecording()   // synchronous: tap callbacks have finished after this
+            closeMicChunk(final: true)
+            emitStoppedIfNeeded(filePath: "", duration: Double(micTotalFrames) / Recorder.micOnlyRate)
+            return
+        }
         guard isActive else {
             emitStoppedIfNeeded(filePath: "", duration: 0)
             return
@@ -344,7 +362,157 @@ final class Recorder: NSObject {
         }
     }
 
+    // MARK: - Voice-only recording (no screen capture)
+
+    func startMicOnly(jobId: String, chunkDuration: Int, outputDir: String, micDeviceLabel: String) async {
+        self.jobId = jobId
+        self.chunkDuration = Double(chunkDuration)
+        self.outputDir = URL(fileURLWithPath: outputDir)
+        self.chunkIndex = 0
+        self.micOnly = true
+        self.hasVideoOutput = false
+        self.recordingStoppedEmitted = false
+        self.micDeviceLabel = micDeviceLabel
+        self.micChunkTarget = Int64(Double(chunkDuration) * Recorder.micOnlyRate)
+        fputs("[swift] start voice-only job=\(jobId)\n", stderr)
+
+        do {
+            try FileManager.default.createDirectory(
+                at: self.outputDir, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            emitError(id: jobId, message: "start: \(error.localizedDescription)")
+            return
+        }
+
+        let granted = await withCheckedContinuation { cont in
+            AVCaptureDevice.requestAccess(for: .audio) { g in cont.resume(returning: g) }
+        }
+        guard granted else {
+            emitError(id: jobId, message: "Microphone permission denied — grant access in System Settings → Privacy & Security → Microphone")
+            return
+        }
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let inputFormat = inputNode.inputFormat(forBus: 0)
+        guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
+            emitError(id: jobId, message: "No microphone input device found")
+            return
+        }
+        guard let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Recorder.micOnlyRate,
+                                            channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: inputFormat, to: outFormat) else {
+            emitError(id: jobId, message: "Could not set up audio conversion")
+            return
+        }
+        micOutFormat = outFormat
+        micConverter = converter
+        engine.prepare()
+
+        let tap: AVAudioNodeTapBlock = { [weak self] buffer, _ in self?.micOnlyIngest(buffer) }
+        let installTap = {
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: tap)
+        }
+        installTap()
+
+        isActive = true
+        do {
+            try engine.start()
+            if !micDeviceLabel.isEmpty {
+                engine.stop()
+                setInputDevice(label: micDeviceLabel, on: engine)
+                installTap()
+                try engine.start()
+            }
+            micEngine = engine
+            fputs("[swift] voice-only started (rate=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount))\n", stderr)
+        } catch {
+            isActive = false
+            inputNode.removeTap(onBus: 0)
+            emitError(id: jobId, message: "start: \(error.localizedDescription)")
+        }
+    }
+
+    /// Runs on the audio tap thread. Converts to mono 32 kHz and writes into fixed-length chunks,
+    /// splitting buffers exactly at the boundary so chunk N always starts at N × chunkDuration.
+    private func micOnlyIngest(_ buffer: AVAudioPCMBuffer) {
+        guard isActive, let conv = micConverter, let fmt = micOutFormat else { return }
+        let ratio = fmt.sampleRate / buffer.format.sampleRate
+        let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: cap) else { return }
+
+        var supplied = false
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, status in
+            if supplied { status.pointee = .noDataNow; return nil }
+            supplied = true
+            status.pointee = .haveData
+            return buffer
+        }
+        if err != nil || out.frameLength == 0 { return }
+
+        let frames = Int(out.frameLength)
+        guard let data = out.floatChannelData?[0] else { return }
+        if micMuted {
+            // keep the timeline aligned: write silence
+            memset(data, 0, frames * MemoryLayout<Float>.size)
+            lastMicLevel = 0
+        } else {
+            lastMicLevel = computeRMS(out)
+        }
+        lastSystemLevel = 0
+        emitLevelThrottled()
+
+        var offset = 0
+        while offset < frames {
+            if micChunkFile == nil && !openMicChunk() { return }
+            let room = Int(micChunkTarget - micChunkFrames)
+            let n = min(frames - offset, room)
+            guard let slice = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n)),
+                  let dst = slice.floatChannelData?[0] else { return }
+            memcpy(dst, data + offset, n * MemoryLayout<Float>.size)
+            slice.frameLength = AVAudioFrameCount(n)
+            do { try micChunkFile?.write(from: slice) }
+            catch { fputs("[swift] voice-only write error: \(error)\n", stderr) }
+            micChunkFrames += Int64(n)
+            micTotalFrames += Int64(n)
+            offset += n
+            if micChunkFrames >= micChunkTarget { closeMicChunk(final: false) }
+        }
+    }
+
+    private func openMicChunk() -> Bool {
+        let path = outputDir.appendingPathComponent("chunk_\(chunkIndex).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: Recorder.micOnlyRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 64_000,
+        ]
+        do {
+            micChunkFile = try AVAudioFile(forWriting: path, settings: settings)
+            micChunkFrames = 0
+            return true
+        } catch {
+            fputs("[swift] voice-only: cannot open chunk \(chunkIndex): \(error)\n", stderr)
+            emitError(id: jobId, message: "Cannot write audio: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func closeMicChunk(final: Bool) {
+        guard let file = micChunkFile else { return }
+        let path = file.url.path
+        micChunkFile = nil   // dealloc finalizes the m4a
+        let idx = chunkIndex
+        chunkIndex += 1
+        micChunkFrames = 0
+        emitChunkReady(id: jobId, path: path, offset: Double(idx) * chunkDuration, index: idx)
+    }
+
     func toggleMic(enabled: Bool) async {
+        if micOnly { micMuted = !enabled; return }
         if enabled {
             if micEngine != nil {
                 // Engine already running — just unmute

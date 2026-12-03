@@ -4,6 +4,7 @@ pub mod folders;
 pub mod jobs;
 pub mod live;
 pub mod notes;
+pub mod playback;
 pub mod projects;
 pub mod recording;
 pub mod segments;

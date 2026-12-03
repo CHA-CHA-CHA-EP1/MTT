@@ -15,7 +15,7 @@ JOB_ID    ?= test-1
 WINDOW_ID ?= 0
 DURATION  ?= 10
 
-.PHONY: install install-worker install-recorder sign-dev dev build build-release test test-rust test-ts test-init test-transcribe test-recorder test-record clean check-deps
+.PHONY: install install-worker install-recorder sign-dev dev build build-worker smoke-worker build-release test test-rust test-ts test-init test-transcribe test-recorder test-record clean check-deps
 
 # --- Dependency check ---
 
@@ -106,13 +106,15 @@ dev:
 build:
 	pnpm tauri build
 
-# Full release build: PyInstaller worker + screen-recorder → bundle into .app/.dmg
-build-release: install-worker install-recorder
-	@echo "→ Building Python worker with PyInstaller..."
+# Packaged worker only (PyInstaller). Faster than build-release when fixing packaging problems:
+#   make build-worker && make smoke-worker
+build-worker:
+	@echo "→ Building Python worker with PyInstaller (--onedir)..."
 	$(PIP) install pyinstaller --quiet
 	mkdir -p src-tauri/binaries
+	rm -rf src-tauri/binaries/mtt-worker src-tauri/binaries/mtt-worker-aarch64-apple-darwin
 	cd $(WORKER) && ../$(VENV)/bin/pyinstaller main.py \
-		--onefile --name mtt-worker \
+		--onedir --name mtt-worker \
 		--distpath ../src-tauri/binaries \
 		--workpath /tmp/mtt-pyinstaller \
 		--specpath /tmp/mtt-pyinstaller \
@@ -120,10 +122,18 @@ build-release: install-worker install-recorder
 		--collect-all silero_vad \
 		--collect-all lightning \
 		--collect-all pytorch_lightning \
+		--collect-all lightning_fabric \
 		--collect-all sentencepiece \
 		--collect-all librosa \
 		--clean --noconfirm
-	mv src-tauri/binaries/mtt-worker src-tauri/binaries/mtt-worker-aarch64-apple-darwin
+	@echo "✓ worker → src-tauri/binaries/mtt-worker/ (run: make smoke-worker)"
+
+# Start the packaged worker and check it reaches "ready" (loads VAD + model; ~1-2 min).
+smoke-worker:
+	$(PY) $(WORKER)/smoke_test.py src-tauri/binaries/mtt-worker/mtt-worker
+
+# Full release build: PyInstaller worker + screen-recorder → bundle into .app/.dmg
+build-release: install-worker install-recorder build-worker
 	@echo "→ Copying screen-recorder sidecar..."
 	cp $(RECORDER_BIN) src-tauri/binaries/screen-recorder-aarch64-apple-darwin
 	codesign --sign - --force src-tauri/binaries/screen-recorder-aarch64-apple-darwin
@@ -132,9 +142,12 @@ build-release: install-worker install-recorder
 	@echo "→ Injecting sidecars into .app bundle..."
 	@app=$$(ls -d src-tauri/target/release/bundle/macos/*.app | head -1); \
 	echo "  app: $$app"; \
-	cp src-tauri/binaries/mtt-worker-aarch64-apple-darwin "$$app/Contents/MacOS/mtt-worker"; \
+	rm -rf "$$app/Contents/Resources/mtt-worker"; \
+	mkdir -p "$$app/Contents/Resources"; \
+	cp -R src-tauri/binaries/mtt-worker "$$app/Contents/Resources/mtt-worker"; \
 	cp src-tauri/binaries/screen-recorder-aarch64-apple-darwin "$$app/Contents/MacOS/screen-recorder"; \
-	codesign --sign - --force "$$app/Contents/MacOS/mtt-worker"; \
+	echo "→ Signing worker files (every Mach-O inside the folder)..."; \
+	find "$$app/Contents/Resources/mtt-worker" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -u+x \) -exec codesign --sign - --force {} +; \
 	codesign --sign - --force "$$app/Contents/MacOS/screen-recorder"; \
 	echo "→ Repackaging DMG..."; \
 	dmg_dir=src-tauri/target/release/bundle/dmg; \

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecorderCommand {
     ListWindows,
-    Start { id: String, window_id: u32, chunk_duration: u32, output_dir: String, include_mic: bool, mic_device_label: String },
+    Start { id: String, window_id: u32, chunk_duration: u32, output_dir: String, include_mic: bool, mic_device_label: String, source: String },
     Stop { id: String },
     Screenshot { window_id: u32 },
     ToggleMic { enabled: bool },
@@ -27,6 +27,7 @@ pub struct WindowInfo {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RecorderEvent {
     Windows { windows: Vec<WindowInfo> },
+    WindowThumbnail { id: u32, path: String },
     LiveSegment { id: String, idx: i64, start: f64, end: f64, text: String },
     ChunkReady { id: String, path: String, offset: f64, index: u32 },
     RecordingStopped { id: String, file_path: String, duration: f64 },

@@ -15,14 +15,20 @@ if #available(macOS 13.0, *) {
             case .listWindows:
                 await listWindows()
 
-            case .start(let id, let windowId, let chunkDuration, let outputDir, let includeMic, let micDeviceLabel):
+            case .start(let id, let windowId, let chunkDuration, let outputDir, let includeMic, let micDeviceLabel, let source):
                 let rec = Recorder()
                 recorder = rec
                 startTask = Task {
-                    await rec.start(
-                        jobId: id, windowId: windowId,
-                        chunkDuration: chunkDuration, outputDir: outputDir,
-                        includeMic: includeMic, micDeviceLabel: micDeviceLabel)
+                    if source == "mic" {
+                        await rec.startMicOnly(
+                            jobId: id, chunkDuration: chunkDuration,
+                            outputDir: outputDir, micDeviceLabel: micDeviceLabel)
+                    } else {
+                        await rec.start(
+                            jobId: id, windowId: windowId,
+                            chunkDuration: chunkDuration, outputDir: outputDir,
+                            includeMic: includeMic, micDeviceLabel: micDeviceLabel)
+                    }
                 }
 
             case .screenshot(let windowId):

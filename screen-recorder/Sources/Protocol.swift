@@ -10,7 +10,7 @@ struct WindowInfo: Codable {
 
 enum IncomingMessage: Decodable {
     case listWindows
-    case start(id: String, windowId: UInt32, chunkDuration: Int, outputDir: String, includeMic: Bool, micDeviceLabel: String)
+    case start(id: String, windowId: UInt32, chunkDuration: Int, outputDir: String, includeMic: Bool, micDeviceLabel: String, source: String)
     case stop(id: String)
     case screenshot(windowId: UInt32)
     case toggleMic(enabled: Bool)
@@ -23,6 +23,7 @@ enum IncomingMessage: Decodable {
         case includeMic = "include_mic"
         case micDeviceLabel = "mic_device_label"
         case toggleMic = "toggle_mic"
+        case source
         case enabled
     }
 
@@ -34,11 +35,12 @@ enum IncomingMessage: Decodable {
         case "start":
             self = .start(
                 id: try c.decode(String.self, forKey: .id),
-                windowId: try c.decode(UInt32.self, forKey: .windowId),
+                windowId: (try? c.decode(UInt32.self, forKey: .windowId)) ?? 0,
                 chunkDuration: try c.decode(Int.self, forKey: .chunkDuration),
                 outputDir: try c.decode(String.self, forKey: .outputDir),
                 includeMic: (try? c.decode(Bool.self, forKey: .includeMic)) ?? true,
-                micDeviceLabel: (try? c.decode(String.self, forKey: .micDeviceLabel)) ?? ""
+                micDeviceLabel: (try? c.decode(String.self, forKey: .micDeviceLabel)) ?? "",
+                source: (try? c.decode(String.self, forKey: .source)) ?? "window"
             )
         case "stop":
             self = .stop(id: try c.decode(String.self, forKey: .id))
@@ -88,4 +90,8 @@ func emitLiveSegment(id: String, idx: Int, start: Double, end: Double, text: Str
 
 func emitAudioLevel(id: String, systemLevel: Float, micLevel: Float) {
     emit(["type": "audio_level", "id": id, "system_level": systemLevel, "mic_level": micLevel])
+}
+
+func emitWindowThumbnail(id: UInt32, path: String) {
+    emit(["type": "window_thumbnail", "id": id, "path": path])
 }

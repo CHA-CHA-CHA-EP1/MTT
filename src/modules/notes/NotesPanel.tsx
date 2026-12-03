@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { registerNotesFlush } from "./notesFlush";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
@@ -126,6 +127,7 @@ export function NotesPanel({
       if (savedTimer.current) clearTimeout(savedTimer.current);
       setSaveState("saving");
       saveTimer.current = setTimeout(async () => {
+        saveTimer.current = null;
         try {
           await saveJobNotes(jobId, editor.getHTML());
           setSaveState("saved");
@@ -151,6 +153,18 @@ export function NotesPanel({
       if (notes) editor.commands.setContent(notes, { emitUpdate: false });
     });
   }, [jobId, editor]);
+
+  // Let other features (AI chat) force a save of pending edits
+  useEffect(() => {
+    if (!editor) return;
+    registerNotesFlush(async () => {
+      if (!saveTimer.current) return;
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      await saveJobNotes(jobId, editor.getHTML());
+    });
+    return () => registerNotesFlush(null);
+  }, [editor, jobId]);
 
   // Cleanup timers on unmount
   useEffect(() => () => {

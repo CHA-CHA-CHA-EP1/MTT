@@ -6,6 +6,8 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cancelAiStream, ChatMessage, chatWithTranscript, getAiConfig, listAiModels, getSummaryConfig } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
+import { flushNotes } from "@/modules/notes/notesFlush";
+import { useChatMessages, useChatStore } from "./chatStore";
 
 interface Props {
   jobId: string;
@@ -13,7 +15,9 @@ interface Props {
 }
 
 export function ChatPanel({ jobId, onClose }: Props) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const messages = useChatMessages(jobId);
+  const update = useChatStore((st) => st.update);
+  const setMessages = (fn: (prev: ChatMessage[]) => ChatMessage[]) => update(jobId, fn);
   const [input, setInput] = useState("");
   const [model, setModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
@@ -22,6 +26,14 @@ export function ChatPanel({ jobId, onClose }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const unlistenRef = useRef<Array<() => void>>([]);
+
+  // Focus on open, and whenever ⌘J asks for it
+  useEffect(() => {
+    inputRef.current?.focus();
+    const focus = () => inputRef.current?.focus();
+    window.addEventListener("mtt:focus-chat", focus);
+    return () => window.removeEventListener("mtt:focus-chat", focus);
+  }, []);
 
   // Cleanup lingering listeners on unmount (e.g. panel closed while streaming)
   useEffect(() => () => { unlistenRef.current.forEach(f => f()); }, []);
@@ -45,11 +57,10 @@ export function ChatPanel({ jobId, onClose }: Props) {
     setError("");
 
     const newMessages: ChatMessage[] = [...messages, { role: "user", content: text }];
-    setMessages(newMessages);
     setStreaming(true);
 
-    // Add empty assistant message to stream into
-    setMessages((prev) => [...prev, { role: "assistant", content: "" }]);
+    // Show the question plus an empty assistant message to stream into
+    setMessages(() => [...newMessages, { role: "assistant", content: "" }]);
 
     const unlisten = await listen<{ job_id: string; text: string }>("chat:chunk", (e) => {
       if (e.payload.job_id === jobId) {
@@ -79,6 +90,7 @@ export function ChatPanel({ jobId, onClose }: Props) {
     unlistenRef.current.push(unlisten, unlistenDone);
 
     try {
+      await flushNotes();   // include the line that was just typed in Notes
       await chatWithTranscript(jobId, model, newMessages);
     } catch (e: unknown) {
       const msg = typeof e === "object" && e !== null && "message" in e
@@ -130,7 +142,7 @@ export function ChatPanel({ jobId, onClose }: Props) {
             <MessageSquare className="h-8 w-8 text-muted-foreground/40" />
             <p className="text-xs text-muted-foreground">Ask anything about this transcript</p>
             <div className="mt-2 flex flex-col gap-1.5 w-full">
-              {["Summarize the key decisions", "What action items were mentioned?", "Who said what about the budget?"].map((q) => (
+              {["What does this term mean in this discussion?", "Summarize what we have covered so far", "What action items were mentioned?"].map((q) => (
                 <button
                   key={q}
                   onClick={() => { setInput(q); inputRef.current?.focus(); }}
@@ -209,7 +221,7 @@ export function ChatPanel({ jobId, onClose }: Props) {
             </button>
           )}
         </div>
-        <p className="mt-1.5 text-[10px] text-muted-foreground/50">Enter to send · Shift+Enter for newline</p>
+        <p className="mt-1.5 text-[10px] text-muted-foreground/50">Enter to send · Shift+Enter for newline · ⌘J to focus</p>
       </div>
     </ResizablePanel>
   );

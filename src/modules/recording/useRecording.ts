@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { startRecording, stopRecording, type WindowInfo, type MicOptions } from "@/lib/tauri";
+import { startRecording, stopRecording, VOICE_ONLY_WINDOW, type WindowInfo, type MicOptions } from "@/lib/tauri";
 import { useWhisperStore } from "@/lib/whisperConfig";
 import { useRecordingStore } from "./recordingStore";
 
@@ -51,7 +51,15 @@ export function useRecording(spaceId: string | undefined, onJobCreated: (jobId: 
   const start = async (window: WindowInfo, micOptions: MicOptions = { enabled: true, deviceLabel: "" }) => {
     if (!spaceId) return;
     try {
-      const jobId = await startRecording(spaceId, window.id, window.title, whisperModel, micOptions.enabled, micOptions.deviceLabel);
+      const voiceOnly = window.id === VOICE_ONLY_WINDOW.id;
+      const jobId = await startRecording(
+        spaceId, window.id,
+        // Voice recordings have no window title, so make each name unique with the start time.
+        voiceOnly ? `${window.title} · ${new Date().toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : window.title,
+        whisperModel,
+        voiceOnly ? true : micOptions.enabled, micOptions.deviceLabel,
+        voiceOnly ? "mic" : "window",
+      );
       setState({ jobId, elapsed: 0, windowId: window.id });
       setWindowId(window.id);
       onJobCreated(jobId);

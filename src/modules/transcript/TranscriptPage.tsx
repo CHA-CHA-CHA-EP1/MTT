@@ -10,7 +10,7 @@ import { ThemeToggle } from "@/common/components/ThemeToggle";
 import { Player } from "./Player";
 import { DVRPlayer, DVRChunk } from "./DVRPlayer";
 import { cn, formatDuration } from "@/lib/utils";
-import { getJob, getAiConfig, updateSegment, searchSegmentsInJob, stopRecording, cancelJob, retranscribeJob, setLiveEnabled, toggleMic, captureWindowScreenshot, Segment } from "@/lib/tauri";
+import { getJob, getAiConfig, updateSegment, searchSegmentsInJob, stopRecording, cancelJob, retranscribeJob, setLiveEnabled, toggleMic, captureWindowScreenshot, getPlaybackSource, playbackUrl, openInDefaultPlayer, Segment } from "@/lib/tauri";
 import { ensureWorkerReady } from "@/lib/workerInit";
 import { useLiveStatus } from "./useLiveStatus";
 import { useWhisperStore } from "@/lib/whisperConfig";
@@ -159,6 +159,12 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
   const ccMenuRef = useRef<HTMLDivElement>(null);
 
   const [videoSrc, setVideoSrc] = useState<string | null>(null);
+  // Long recordings are played through an HLS copy (see media.rs); keep the original path for fallbacks.
+  const [mediaPath, setMediaPath] = useState<string | null>(null);
+  const [preparingMedia, setPreparingMedia] = useState(false);
+  const [noAudioNotice, setNoAudioNotice] = useState(false);
+  const playbackKindRef = useRef<"file" | "hls">("file");
+  const triedForceRef = useRef(false);
   const [title, setTitle] = useState("Transcript");
   const [isLiveRecording, setIsLiveRecording] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
@@ -286,14 +292,61 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
         setIsLiveRecording(true);
       } else if (job.status === "running") {
         setIsRefining(true);
-        if (job.file_path) setVideoSrc(convertFileSrc(job.file_path));
+        if (job.file_path) loadMedia(jobId, job.file_path);
       } else if (job.file_path) {
-        setVideoSrc(convertFileSrc(job.file_path));
+        loadMedia(jobId, job.file_path);
       }
       setTitle(job.title ?? job.recording_window ?? job.file_path.split("/").pop() ?? "Transcript");
     });
     getAiConfig().then((cfg) => setHasAiConfig(!!cfg?.api_key));
   }, [jobId]);
+
+
+  // Pick what the player reads: the recording itself, or (long recordings) its HLS copy.
+  const loadMedia = useCallback(async (id: string, filePath: string) => {
+    setMediaPath(filePath);
+    setNoAudioNotice(false);
+    triedForceRef.current = false;
+    playbackKindRef.current = "file";
+    const slow = setTimeout(() => setPreparingMedia(true), 400);
+    try {
+      const src = await getPlaybackSource(id);
+      if (jobIdRef.current !== id) return;
+      playbackKindRef.current = src.kind;
+      setVideoSrc(playbackUrl(src));
+    } catch (e) {
+      console.error("playback source failed, using the original file:", e);
+      if (jobIdRef.current === id) setVideoSrc(convertFileSrc(filePath));
+    } finally {
+      clearTimeout(slow);
+      setPreparingMedia(false);
+    }
+  }, []);
+
+  // The webview found no audio track. If the file does have sound, retry through HLS once,
+  // and if that does not help either, tell the user how to listen.
+  const handleNoAudio = useCallback(async () => {
+    const id = jobIdRef.current;
+    if (!id) return;
+    if (!triedForceRef.current) {
+      triedForceRef.current = true;
+      try {
+        const src = await getPlaybackSource(id, true);
+        if (jobIdRef.current !== id) return;
+        if (src.has_audio === false) return; // the recording really is silent
+        if (src.kind === "hls" && playbackKindRef.current === "file") {
+          playbackKindRef.current = "hls";
+          setVideoSrc(playbackUrl(src));
+          return;
+        }
+        setNoAudioNotice(true);
+      } catch {
+        setNoAudioNotice(true);
+      }
+      return;
+    }
+    setNoAudioNotice(true);
+  }, []);
 
   // Recording elapsed timer
   useEffect(() => {
@@ -327,7 +380,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
       setLiveChunks([]);
       setMicLevel(0);
       setSystemLevel(0);
-      if (ev.payload.file_path) setVideoSrc(convertFileSrc(ev.payload.file_path));
+      if (ev.payload.file_path) loadMedia(jobId, ev.payload.file_path);
       // Live on: the backend keeps transcribing the rest and reports "done" via live:status.
       // Live off: show the Transcribe button.
       setJobStatus(liveEnabledRef.current ? "running" : "pending");
@@ -532,6 +585,21 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [setPanelOpen]);
+
+  // ⌘J: open the chat and jump to its input (works while recording and from the notes editor)
+  useEffect(() => {
+    if (!hasAiConfig) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "j") return;
+      e.preventDefault();
+      setSummaryOpen(false);
+      setCorrectionOpen(false);
+      setChatOpen(true);
+      setTimeout(() => window.dispatchEvent(new Event("mtt:focus-chat")), 0);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasAiConfig]);
 
   const fullText = useMemo(
     () => segments.map((s) => s.corrected_text ?? s.text).join(" "),
@@ -749,7 +817,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
           </div>
 
           <button
-            onClick={() => { setNotesOpen((v) => !v); setSummaryOpen(false); setCorrectionOpen(false); setChatOpen(false); }}
+            onClick={() => { setNotesOpen((v) => !v); setSummaryOpen(false); setCorrectionOpen(false); }}
             title="Notes"
             className={cn(
               "flex items-center gap-1 rounded px-2 py-1.5 text-xs transition-colors",
@@ -775,9 +843,9 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
           </button>
 
           <button
-            onClick={() => { setChatOpen((v) => !v); setSummaryOpen(false); setCorrectionOpen(false); setNotesOpen(false); }}
-            disabled={!hasAiConfig || isLiveRecording}
-            title={isLiveRecording ? "AI features unavailable during recording" : hasAiConfig ? "Chat with transcript" : "Set up AI in Settings first"}
+            onClick={() => { setChatOpen((v) => !v); setSummaryOpen(false); setCorrectionOpen(false); }}
+            disabled={!hasAiConfig}
+            title={hasAiConfig ? "Chat about this meeting (⌘J)" : "Set up AI in Settings first"}
             className={cn(
               "flex items-center gap-1 rounded px-2 py-1.5 text-xs transition-colors",
               chatOpen ? "text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -901,11 +969,36 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                   onSeek={handleSeekReady}
                 />
               ) : (
-                <Player
-                  src={videoSrc}
-                  onTimeUpdate={handleTimeUpdate}
-                  onSeek={handleSeekReady}
-                />
+                <>
+                  {noAudioNotice && mediaPath && (
+                    <div className="flex shrink-0 items-center gap-2 border-b bg-amber-500/15 px-3 py-1.5 text-xs">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                      <span className="flex-1">
+                        Audio can't play inside mtt for this recording. The file is fine; open it in your default player to listen.
+                      </span>
+                      <button
+                        onClick={() => openInDefaultPlayer(mediaPath).catch(console.error)}
+                        className="shrink-0 rounded border px-2 py-0.5 font-medium hover:bg-accent"
+                      >
+                        Open in default player
+                      </button>
+                    </div>
+                  )}
+                  <div className="relative min-h-0 flex-1">
+                    <Player
+                      src={videoSrc}
+                      onTimeUpdate={handleTimeUpdate}
+                      onSeek={handleSeekReady}
+                      onNoAudio={handleNoAudio}
+                    />
+                    {preparingMedia && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 text-xs text-white/80">
+                        <Loader2 className="h-5 w-5 animate-spin" />
+                        Preparing this long recording for playback…
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
             </div>
           )}

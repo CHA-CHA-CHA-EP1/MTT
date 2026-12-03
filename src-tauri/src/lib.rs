@@ -2,6 +2,7 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod live;
+pub mod media;
 pub mod state;
 pub mod worker;
 
@@ -24,6 +25,21 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
+        // Serves HLS copies of long recordings (see media.rs for why `asset://` can't).
+        .register_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request| {
+            let root = ctx.app_handle().path().app_data_dir().map(|d| d.join("recordings")).unwrap_or_default();
+            let range = request.headers().get("range").and_then(|v| v.to_str().ok());
+            let r = media::serve(&root, request.uri().path(), range);
+            let mut b = tauri::http::Response::builder()
+                .status(r.status)
+                .header("Content-Type", r.content_type)
+                .header("Accept-Ranges", "bytes")
+                .header("Access-Control-Allow-Origin", "*");
+            if let Some(cr) = r.content_range {
+                b = b.header("Content-Range", cr);
+            }
+            b.body(r.body).unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        })
         .setup(|app| {
             let app_handle = app.handle().clone();
 
@@ -68,13 +84,17 @@ pub fn run() {
                 .parent()
                 .expect("repo root");
 
-            // In a bundled .app, sidecars live next to the main executable.
+            // In a bundled .app the screen recorder sits next to the main executable and the
+            // Python worker is a PyInstaller --onedir folder in Contents/Resources/mtt-worker/
+            // (unpacked once at install, so it starts without extracting ~1 GB on every launch).
             // In dev, fall back to repo paths.
             let exe_dir = std::env::current_exe().ok()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
             let (worker_bin, worker_args): (std::path::PathBuf, Vec<String>) = {
-                let prod = exe_dir.as_ref().map(|d| d.join("mtt-worker"));
+                let prod = exe_dir.as_ref()
+                    .and_then(|d| d.parent())                       // Contents/
+                    .map(|contents| contents.join("Resources/mtt-worker/mtt-worker"));
                 if prod.as_ref().map(|p| p.exists()).unwrap_or(false) {
                     (prod.unwrap(), vec![])
                 } else {
@@ -208,6 +228,8 @@ pub fn run() {
             commands::recording::capture_window_screenshot,
             commands::recording::toggle_mic,
             commands::recording::get_storage_info,
+            commands::playback::get_playback_source,
+            commands::playback::open_in_default_player,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -527,6 +549,9 @@ fn handle_recorder_event(
             })).ok();
             // After "stopped" (UI: pending): if live is on it takes over (running → done).
             live.on_recording_stopped(&id);
+        }
+        RecorderEvent::WindowThumbnail { id, path } => {
+            app.emit("recorder:thumbnail", serde_json::json!({ "id": id, "path": path })).ok();
         }
         RecorderEvent::Screenshot { path } => {
             app.emit("recorder:screenshot", serde_json::json!({ "path": path })).ok();

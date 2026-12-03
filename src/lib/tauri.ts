@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 export interface Project {
   id: string;
@@ -272,7 +272,11 @@ export const startRecording = (
   whisperModel: string,
   includeMic: boolean,
   micDeviceLabel: string,
-) => invoke<string>("start_recording", { spaceId, windowId, windowTitle, whisperModel, includeMic, micDeviceLabel });
+  source: "window" | "mic" = "window",
+) => invoke<string>("start_recording", { spaceId, windowId, windowTitle, whisperModel, includeMic, micDeviceLabel, source });
+
+/** Pseudo-window meaning "record the microphone only, no screen capture". */
+export const VOICE_ONLY_WINDOW: WindowInfo = { id: 0, title: "Voice recording", app: "Microphone" };
 
 export const stopRecording = (id: string) =>
   invoke<void>("stop_recording", { id });
@@ -296,3 +300,17 @@ export interface ChatMessage { role: "user" | "assistant"; content: string; }
 
 export const chatWithTranscript = (jobId: string, model: string, messages: ChatMessage[]) =>
   invoke<void>("chat_with_transcript", { jobId, model, messages });
+
+export interface PlaybackSource { kind: "file" | "hls"; path: string; has_audio: boolean | null; }
+
+/** URL the webview can load for a playback source. HLS goes through the app's own `mttmedia`
+ *  scheme because the built-in asset protocol breaks HLS (wrong content type, 1 MB responses). */
+export const playbackUrl = (src: PlaybackSource) =>
+  convertFileSrc(src.path, src.kind === "hls" ? "mttmedia" : "asset");
+
+/** Where to play a job's media from. `force` = the player found no audio track: try HLS. */
+export const getPlaybackSource = (jobId: string, force = false) =>
+  invoke<PlaybackSource>("get_playback_source", { jobId, force });
+
+export const openInDefaultPlayer = (path: string) =>
+  invoke<void>("open_in_default_player", { path });

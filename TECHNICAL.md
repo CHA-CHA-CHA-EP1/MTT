@@ -367,10 +367,22 @@ make build-release
 Bundles the Python worker with PyInstaller (no external Python needed) plus the screen-recorder
 sidecar, and re-packages the DMG.
 
-> **Check before releasing:** the PyInstaller flags in the `Makefile` (`--collect-all mlx`,
-> `--collect-all mlx_whisper`) date from the previous Whisper/MLX engine and do not collect
-> NeMo/torch, and the DMG name is hard-coded. A packaged worker should be smoke-tested
-> (send it an `init` message and expect `ready`) before tagging.
+Packaging problems are quickest to iterate on with just the worker:
+
+```bash
+make build-worker   # PyInstaller only → src-tauri/binaries/mtt-worker-aarch64-apple-darwin
+make smoke-worker   # starts it, sends `init`, waits for `ready` (loads VAD + model, ~1-2 min)
+```
+
+`smoke-worker` prints `OK: ready after Ns` or the worker's error. A frozen NeMo worker needs
+`--collect-all` for packages that read data files at import (for example
+`lightning_fabric/version.info`); a missing one shows up as `Init failed: [Errno 2] No such
+file or directory: '…/_MEI…/<package>/<file>'`. Add the package to `build-worker` and rebuild.
+
+> **Cold start:** the worker is a `--onefile` binary, so every launch unpacks about 1 GB into a
+> temp folder, and macOS (XProtect) scans those files each time. Expect the worker to take a
+> while before it can answer `init`; `smoke-worker` reports the total. If that is too slow,
+> switch to `--onedir` (it needs the sidecar bundling changed).
 
 End users need `ffmpeg` installed and an internet connection for the first model download.
 

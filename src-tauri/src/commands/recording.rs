@@ -27,7 +27,10 @@ pub fn start_recording(
     whisper_model: String,
     include_mic: bool,
     mic_device_label: String,
+    source: Option<String>,
 ) -> Result<String, AppError> {
+    // "window" (screen + system audio, optional mic) or "mic" (voice only, no screen capture)
+    let source = source.unwrap_or_else(|| "window".into());
     let recorder = state.recorder.as_ref().ok_or_else(|| AppError::Other("screen recorder not available".into()))?;
 
     let id = Uuid::new_v4().to_string();
@@ -64,6 +67,7 @@ pub fn start_recording(
         output_dir: output_dir.to_string_lossy().into_owned(),
         include_mic,
         mic_device_label,
+        source,
     })?;
 
     Ok(id)
