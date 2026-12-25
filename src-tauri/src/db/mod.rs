@@ -34,6 +34,8 @@ pub fn new_pool(path: &str) -> Result<DbPool, DbError> {
         conn.execute("ALTER TABLE jobs ADD COLUMN duration_secs REAL", []).ok();
         // provenance of corrected_text: 'user' (manual edit) | 'ai'; NULL = legacy/none
         conn.execute("ALTER TABLE segments ADD COLUMN corrected_by TEXT", []).ok();
+        // who spoke: NULL = captured (system) audio, 'me' = local microphone
+        conn.execute("ALTER TABLE segments ADD COLUMN speaker TEXT", []).ok();
         // migrate existing projects → spaces (idempotent: INSERT OR IGNORE)
         conn.execute_batch(
             "INSERT OR IGNORE INTO spaces (id, name, created_at)

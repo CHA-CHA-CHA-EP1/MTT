@@ -44,6 +44,18 @@ export interface Segment {
   text: string;
   corrected_text: string | null;
   suspect: boolean;
+  /** "me" = the local microphone; "s1", "s2", … = a speaker in the captured meeting audio,
+   *  "s1+s2" = several people spoke in this line; null/undefined = unknown. */
+  speaker?: string | null;
+}
+
+/** Display text for a segment's speaker, e.g. "Me", "Speaker 2", "Speaker 1 + 2". */
+export function speakerText(speaker?: string | null): string | null {
+  if (!speaker) return null;
+  if (speaker === "me") return "Me";
+  const m = /^s(\d+(?:\+s\d+)*)$/.exec(speaker);
+  if (!m) return null;
+  return "Speaker " + m[1].replace(/\+s/g, " + ");
 }
 
 // Projects
@@ -259,8 +271,22 @@ export interface WindowInfo {
 
 export interface MicOptions {
   enabled: boolean;
-  deviceLabel: string;
+  /** CoreAudio UID of the chosen microphone; "" = system default. */
+  deviceUid: string;
 }
+
+export interface AudioInput {
+  uid: string;
+  name: string;
+  is_default: boolean;
+}
+
+/** Asks the recorder for connected microphones; the answer arrives as `recorder:audio_inputs`. */
+export const listAudioInputs = () => invoke<void>("list_audio_inputs");
+
+/** Switch the microphone of the running recording ("" = system default). */
+export const setMicDevice = (id: string, uid: string) =>
+  invoke<void>("set_mic_device", { id, uid });
 
 export const listWindows = () =>
   invoke<void>("list_windows");
@@ -271,9 +297,9 @@ export const startRecording = (
   windowTitle: string,
   whisperModel: string,
   includeMic: boolean,
-  micDeviceLabel: string,
+  micDeviceUid: string,
   source: "window" | "mic" = "window",
-) => invoke<string>("start_recording", { spaceId, windowId, windowTitle, whisperModel, includeMic, micDeviceLabel, source });
+) => invoke<string>("start_recording", { spaceId, windowId, windowTitle, whisperModel, includeMic, micDeviceUid, source });
 
 /** Pseudo-window meaning "record the microphone only, no screen capture". */
 export const VOICE_ONLY_WINDOW: WindowInfo = { id: 0, title: "Voice recording", app: "Microphone" };
@@ -314,3 +340,22 @@ export const getPlaybackSource = (jobId: string, force = false) =>
 
 export const openInDefaultPlayer = (path: string) =>
   invoke<void>("open_in_default_player", { path });
+
+export interface MicExportInfo {
+  /** The recording has a separate microphone track. */
+  has_mic: boolean;
+  /** The microphone picked up sound (not just a muted or silent track). */
+  has_audio: boolean;
+  /** Path of an already exported copy with the microphone mixed in. */
+  exported: string | null;
+}
+export const micExportInfo = (path: string) =>
+  invoke<MicExportInfo>("mic_export_info", { path });
+
+/** Build (or reuse) a copy of the video with the microphone mixed in; returns its path. */
+export const exportMixed = (path: string) =>
+  invoke<string>("export_mixed", { path });
+
+/** Show the file in Finder, selected in its folder. */
+export const revealInFinder = (path: string) =>
+  invoke<void>("reveal_in_finder", { path });

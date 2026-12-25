@@ -33,6 +33,13 @@ class TranscribeFileMessage(BaseModel):
     engine: Literal["pathumma"] = "pathumma"
 
 
+class DiarizeFileMessage(BaseModel):
+    """Who speaks when in a recording's captured audio (speaker turns, no names)."""
+    type: Literal["diarize_file"]
+    id: str
+    file: str
+
+
 class CancelMessage(BaseModel):
     type: Literal["cancel"]
     id: str
@@ -45,7 +52,7 @@ class FlushMessage(BaseModel):
 
 
 IncomingMessage = Annotated[
-    Union[InitMessage, TranscribeFileMessage, CancelMessage, FlushMessage],
+    Union[InitMessage, TranscribeFileMessage, DiarizeFileMessage, CancelMessage, FlushMessage],
     Field(discriminator="type"),
 ]
 
@@ -76,6 +83,18 @@ class CorrectionMessage(BaseModel):
     id: str
     start_idx: int
     texts: list[str]
+
+
+class SpeakerTurn(BaseModel):
+    start: float
+    end: float
+    speaker: int  # 0-based index; stable within one recording
+
+
+class DiarizationMessage(BaseModel):
+    type: Literal["diarization"] = "diarization"
+    id: str
+    turns: list[SpeakerTurn]
 
 
 class DoneMessage(BaseModel):
@@ -112,6 +131,7 @@ OutgoingMessage = Union[
     TotalMessage,
     ChunkMessage,
     CorrectionMessage,
+    DiarizationMessage,
     DoneMessage,
     ChunkDoneMessage,
     FlushDoneMessage,

@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Monitor, Loader2, X, ArrowLeft, Mic } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { WindowInfo, MicOptions } from "@/lib/tauri";
 import { listWindows, captureWindowScreenshot, VOICE_ONLY_WINDOW } from "@/lib/tauri";
+import { useAudioInputs } from "./useAudioInputs";
 
 interface Props {
   onSelect: (window: WindowInfo, micOptions: MicOptions) => void;
@@ -30,24 +31,32 @@ export function WindowPickerModal({ onSelect, onClose }: Props) {
 
   // Mic state
   const [micEnabled, setMicEnabled] = useState(false);
-  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
-  const [micDeviceId, setMicDeviceId] = useState<string>("");
+  // The recorder picks the mic by its stable CoreAudio UID; the browser only drives the preview meter.
+  const { devices: micDevices } = useAudioInputs();
+  const [micUid, setMicUid] = useState<string>("");
+  const [browserMics, setBrowserMics] = useState<MediaDeviceInfo[]>([]);
   const [micLevel, setMicLevel] = useState(0);
 
-  // Enumerate mic devices on mount (need getUserMedia first for labels)
+  // Default to the system default input once the list arrives.
+  useEffect(() => {
+    if (micUid === "" && micDevices.length > 0) {
+      setMicUid((micDevices.find(d => d.is_default) ?? micDevices[0]).uid);
+    }
+  }, [micDevices, micUid]);
+
+  // Browser device list (labels need a getUserMedia grant) — only to map the chosen mic to a preview stream.
   useEffect(() => {
     navigator.mediaDevices
       .getUserMedia({ audio: true })
-      .then(() => navigator.mediaDevices.enumerateDevices())
-      .then((devices) => {
-        const inputs = devices.filter((d) => d.kind === "audioinput");
-        setMicDevices(inputs);
-        if (inputs.length > 0) setMicDeviceId(inputs[0].deviceId);
-      })
-      .catch(() => {
-        // Ignore permission errors — mic toggle will still work, just no level meter
-      });
+      .then((s) => { s.getTracks().forEach(t => t.stop()); return navigator.mediaDevices.enumerateDevices(); })
+      .then((devices) => setBrowserMics(devices.filter((d) => d.kind === "audioinput")))
+      .catch(() => { /* no preview meter without permission */ });
   }, []);
+
+  const previewDeviceId = useMemo(() => {
+    const name = micDevices.find(d => d.uid === micUid)?.name;
+    return browserMics.find(d => d.label === name || d.label.endsWith(`(${name})`) )?.deviceId ?? "";
+  }, [micDevices, micUid, browserMics]);
 
   // Level meter effect — runs when in preview step and mic is enabled
   useEffect(() => {
@@ -64,7 +73,7 @@ export function WindowPickerModal({ onSelect, onClose }: Props) {
     const setup = async () => {
       try {
         const constraints: MediaStreamConstraints = {
-          audio: micDeviceId ? { deviceId: { exact: micDeviceId } } : true,
+          audio: previewDeviceId ? { deviceId: { exact: previewDeviceId } } : true,
         };
         stream = await navigator.mediaDevices.getUserMedia(constraints);
         ctx = new AudioContext();
@@ -94,7 +103,7 @@ export function WindowPickerModal({ onSelect, onClose }: Props) {
       ctx?.close();
       setMicLevel(0);
     };
-  }, [step, mode, micEnabled, micDeviceId]);
+  }, [step, mode, micEnabled, previewDeviceId]);
 
   useEffect(() => {
     let unlistenFn: (() => void) | null = null;
@@ -198,12 +207,12 @@ export function WindowPickerModal({ onSelect, onClose }: Props) {
                     {/* Device selector */}
                     {micDevices.length > 1 && (
                       <select
-                        value={micDeviceId}
-                        onChange={e => setMicDeviceId(e.target.value)}
+                        value={micUid}
+                        onChange={e => setMicUid(e.target.value)}
                         className="w-full rounded border bg-background px-2 py-1 text-xs text-foreground"
                       >
                         {micDevices.map(d => (
-                          <option key={d.deviceId} value={d.deviceId}>{d.label || "Microphone"}</option>
+                          <option key={d.uid} value={d.uid}>{d.name}{d.is_default ? " (default)" : ""}</option>
                         ))}
                       </select>
                     )}
@@ -286,8 +295,7 @@ export function WindowPickerModal({ onSelect, onClose }: Props) {
               </button>
               <button
                 onClick={() => {
-                  const selectedDevice = micDevices.find(d => d.deviceId === micDeviceId);
-                  onSelect(VOICE_ONLY_WINDOW, { enabled: true, deviceLabel: selectedDevice?.label ?? "" });
+                  onSelect(VOICE_ONLY_WINDOW, { enabled: true, deviceUid: micUid });
                 }}
                 className="flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
               >
@@ -396,10 +404,9 @@ export function WindowPickerModal({ onSelect, onClose }: Props) {
               <button
                 onClick={() => {
                   if (!previewWindow) return;
-                  const selectedDevice = micDevices.find(d => d.deviceId === micDeviceId);
                   onSelect(previewWindow, {
                     enabled: micEnabled,
-                    deviceLabel: selectedDevice?.label ?? "",
+                    deviceUid: micUid,
                   });
                 }}
                 className="flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"

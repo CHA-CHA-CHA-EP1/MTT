@@ -199,12 +199,57 @@ pub fn has_audio_stream(file: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Duration of a media file in seconds, via ffprobe.
+pub fn probe_duration(file: &Path) -> Option<f64> {
+    let out = Command::new(find_tool("ffprobe"))
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The file to hand to the transcriber for the *captured* (system) audio of a job. The playback
+/// copy `recording_mixed.mp4` has the microphone mixed in, so it maps back to the untouched
+/// `recording.mp4`: the mic is transcribed on its own track (see `mic_track`).
+pub fn transcribe_source(file_path: &str) -> String {
+    let p = Path::new(file_path);
+    if p.file_name().and_then(|n| n.to_str()) == Some("recording_mixed.mp4") {
+        if let Some(original) = p.parent().map(|d| d.join("recording.mp4")) {
+            if original.is_file() {
+                return original.to_string_lossy().into_owned();
+            }
+        }
+    }
+    file_path.to_owned()
+}
+
+/// The separately recorded microphone of a job: `(mic.caf path, offset in seconds of its first
+/// sample from the start of the recording)`. None when the job has no mic recording.
+pub fn mic_track(file_path: &str) -> Option<(String, f64)> {
+    let dir = Path::new(file_path).parent()?;
+    let mic = dir.join("mic.caf");
+    if !mic.is_file() { return None; }
+    let offset = std::fs::read_to_string(dir.join("mic.json")).ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("start_offset").and_then(|o| o.as_f64()))
+        .or_else(|| {
+            // Older recordings: the mic is assumed to have run until the end.
+            let rec = probe_duration(Path::new(&transcribe_source(file_path)))?;
+            let m = probe_duration(&mic)?;
+            Some((rec - m).max(0.0))
+        })?;
+    Some((mic.to_string_lossy().into_owned(), offset.max(0.0)))
+}
+
 fn playlist_complete(raw: &Path) -> bool {
     std::fs::read_to_string(raw).map(|s| s.contains("#EXT-X-ENDLIST")).unwrap_or(false)
 }
 
 /// Run ffmpeg to completion, killing it if it exceeds `timeout`.
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(), String> {
+pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(), String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())

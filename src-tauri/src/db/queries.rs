@@ -52,6 +52,9 @@ pub struct Segment {
     pub text: String,
     pub corrected_text: Option<String>,
     pub suspect: bool,
+    /// Who spoke: `Some("me")` for the local microphone, `None` for the captured (system) audio.
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 // --- Project queries ---
@@ -458,9 +461,9 @@ pub fn delete_segments_for_job(conn: &Connection, job_id: &str) -> Result<()> {
 
 pub fn insert_segment(conn: &Connection, seg: &Segment) -> Result<()> {
     conn.execute(
-        "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![seg.job_id, seg.idx, seg.start, seg.end, seg.text, seg.corrected_text, seg.suspect as i32],
+        "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect, speaker)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![seg.job_id, seg.idx, seg.start, seg.end, seg.text, seg.corrected_text, seg.suspect as i32, seg.speaker],
     )?;
     Ok(())
 }
@@ -510,15 +513,15 @@ pub fn append_segments(conn: &Connection, segments: &[Segment]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect)
+            "INSERT INTO segments (job_id, idx, start, end, text, corrected_text, suspect, speaker)
              VALUES (?1,
                      (SELECT COALESCE(MAX(idx) + 1, 0) FROM segments WHERE job_id = ?1),
-                     ?2, ?3, ?4, ?5, ?6)",
+                     ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for seg in segments {
             stmt.execute(params![
                 seg.job_id, seg.start, seg.end,
-                seg.text, seg.corrected_text, seg.suspect as i32
+                seg.text, seg.corrected_text, seg.suspect as i32, seg.speaker
             ])?;
         }
     }
@@ -560,7 +563,7 @@ pub fn apply_refined_segments(conn: &Connection, job_id: &str) -> Result<(usize,
 
     let kept: Vec<(f64, f64)> = {
         let mut stmt = tx.prepare(
-            "SELECT start, end FROM segments WHERE job_id = ?1 AND corrected_text IS NOT NULL",
+            "SELECT start, end FROM segments WHERE job_id = ?1 AND corrected_text IS NOT NULL AND speaker IS NULL",
         )?;
         let rows = stmt.query_map(params![job_id], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)))?;
         rows.collect::<Result<_>>()?
@@ -583,7 +586,7 @@ pub fn apply_refined_segments(conn: &Connection, job_id: &str) -> Result<(usize,
         return Ok((kept.len(), 0));
     }
 
-    tx.execute("DELETE FROM segments WHERE job_id = ?1 AND corrected_text IS NULL", params![job_id])?;
+    tx.execute("DELETE FROM segments WHERE job_id = ?1 AND corrected_text IS NULL AND speaker IS NULL", params![job_id])?;
 
     let mut inserted = 0;
     {
@@ -615,9 +618,160 @@ pub fn apply_refined_segments(conn: &Connection, job_id: &str) -> Result<(usize,
     Ok((kept.len(), inserted))
 }
 
+/// Renumber `idx` of every segment of a job by start time (stable by row id).
+pub fn renumber_segments(conn: &Connection, job_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE segments SET idx = (
+             SELECT COUNT(*) FROM segments s2
+             WHERE s2.job_id = segments.job_id
+               AND (s2.start < segments.start OR (s2.start = segments.start AND s2.id < segments.id))
+         ) WHERE job_id = ?1",
+        params![job_id],
+    )?;
+    Ok(())
+}
+
+/// Replace the stored speaker turns of a job.
+pub fn replace_speaker_turns(conn: &Connection, job_id: &str, turns: &[(f64, f64, i64)]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM speaker_turns WHERE job_id = ?1", params![job_id])?;
+    {
+        let mut stmt = tx.prepare("INSERT INTO speaker_turns (job_id, start, end, speaker) VALUES (?1, ?2, ?3, ?4)")?;
+        for (s, e, spk) in turns {
+            stmt.execute(params![job_id, s, e, spk])?;
+        }
+    }
+    tx.commit()
+}
+
+pub fn delete_speaker_turns(conn: &Connection, job_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM speaker_turns WHERE job_id = ?1", params![job_id])?;
+    Ok(())
+}
+
+/// Label for one transcript segment from the speaker turns: `s1`, or `s1+s2` when more than one
+/// person spoke in it (the transcriber groups continuous speech, so a quick question and its
+/// answer can land in one segment). Overlap shorter than `MIN_SECS` or `MIN_FRAC` of the
+/// segment is boundary jitter, not a second speaker. None when no turn overlaps the segment.
+pub fn speaker_label(seg_start: f64, seg_end: f64, turns: &[(f64, f64, i64)]) -> Option<String> {
+    const MIN_SECS: f64 = 0.6;
+    const MIN_FRAC: f64 = 0.15;
+    let mut per: Vec<(i64, f64)> = Vec::new();
+    for (s, e, spk) in turns {
+        let o = seg_end.min(*e) - seg_start.max(*s);
+        if o <= 0.0 { continue; }
+        match per.iter_mut().find(|(k, _)| k == spk) {
+            Some((_, t)) => *t += o,
+            None => per.push((*spk, o)),
+        }
+    }
+    if per.is_empty() { return None; }
+    per.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let dur = (seg_end - seg_start).max(0.1);
+    let keep: Vec<String> = per
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, t))| *i == 0 || (*t >= MIN_SECS && *t / dur >= MIN_FRAC))
+        .map(|(_, (spk, _))| format!("s{}", spk + 1))
+        .collect();
+    Some(keep.join("+"))
+}
+
+/// Put speaker labels on the captured-audio segments of a job (the microphone, `me`, is left
+/// alone). Safe to call any number of times: the transcript can change under the turns.
+/// Returns how many segments were labelled.
+pub fn apply_speaker_labels(conn: &Connection, job_id: &str) -> Result<usize> {
+    let turns: Vec<(f64, f64, i64)> = {
+        let mut stmt = conn.prepare("SELECT start, end, speaker FROM speaker_turns WHERE job_id = ?1 ORDER BY start")?;
+        let rows = stmt.query_map(params![job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_>>()?
+    };
+    if turns.is_empty() { return Ok(0); }
+    let segs: Vec<(i64, f64, f64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, start, end FROM segments WHERE job_id = ?1 AND (speaker IS NULL OR speaker LIKE 's%')",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_>>()?
+    };
+    let tx = conn.unchecked_transaction()?;
+    let mut n = 0;
+    for (id, s, e) in segs {
+        let label = speaker_label(s, e, &turns);
+        if label.is_some() { n += 1; }
+        tx.execute("UPDATE segments SET speaker = ?1 WHERE id = ?2", params![label, id])?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Remove the microphone transcript of a job (before it is transcribed again).
+pub fn delete_mic_segments(conn: &Connection, job_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM segments WHERE job_id = ?1 AND speaker = 'me'", params![job_id])?;
+    Ok(())
+}
+
+/// Dice coefficient over character bigrams. Thai has no spaces, so words are useless here.
+fn bigram_similarity(a: &str, b: &str) -> f64 {
+    fn grams(s: &str) -> Vec<(char, char)> {
+        let cs: Vec<char> = s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect();
+        cs.windows(2).map(|w| (w[0], w[1])).collect()
+    }
+    let (ga, mut gb) = (grams(a), grams(b));
+    if ga.is_empty() || gb.is_empty() { return 0.0; }
+    let total = (ga.len() + gb.len()) as f64;
+    let mut hits = 0usize;
+    for g in &ga {
+        if let Some(pos) = gb.iter().position(|x| x == g) {
+            gb.swap_remove(pos);
+            hits += 1;
+        }
+    }
+    2.0 * hits as f64 / total
+}
+
+/// A mic segment is speaker bleed (the other participants coming out of the speakers) when it
+/// overlaps a system-audio segment in time and says nearly the same thing.
+pub fn is_echo(mic: (f64, f64, &str), system: &[(f64, f64, String)]) -> bool {
+    let (ms, me, mt) = mic;
+    let dur = (me - ms).max(0.1);
+    system.iter().any(|(ss, se, st)| {
+        let overlap = me.min(*se) - ms.max(*ss);
+        overlap > dur * 0.4 && bigram_similarity(mt, st) >= 0.55
+    })
+}
+
+/// Called once the microphone transcript of a job is complete: drop speaker bleed, then renumber.
+/// Returns how many mic segments were dropped as echo.
+pub fn finalize_mic_segments(conn: &Connection, job_id: &str) -> Result<usize> {
+    let system: Vec<(f64, f64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT start, end, COALESCE(corrected_text, text) FROM segments WHERE job_id = ?1 AND speaker IS NULL",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_>>()?
+    };
+    let mic: Vec<(i64, f64, f64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, start, end, text FROM segments WHERE job_id = ?1 AND speaker = 'me'",
+        )?;
+        let rows = stmt.query_map(params![job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<Result<_>>()?
+    };
+    let mut dropped = 0;
+    for (id, s, e, t) in &mic {
+        if is_echo((*s, *e, t), &system) {
+            conn.execute("DELETE FROM segments WHERE id = ?1", params![id])?;
+            dropped += 1;
+        }
+    }
+    renumber_segments(conn, job_id)?;
+    Ok(dropped)
+}
+
 pub fn get_segments(conn: &Connection, job_id: &str) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
-        "SELECT id, job_id, idx, start, end, text, corrected_text, suspect
+        "SELECT id, job_id, idx, start, end, text, corrected_text, suspect, speaker
          FROM segments WHERE job_id = ?1 ORDER BY idx, id",
     )?;
     let rows = stmt.query_map(params![job_id], |row| {
@@ -630,6 +784,7 @@ pub fn get_segments(conn: &Connection, job_id: &str) -> Result<Vec<Segment>> {
             text: row.get(5)?,
             corrected_text: row.get(6)?,
             suspect: row.get::<_, i32>(7)? != 0,
+            speaker: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -639,7 +794,7 @@ pub fn get_segments(conn: &Connection, job_id: &str) -> Result<Vec<Segment>> {
 /// increasing per insert, so this is a safe cursor for incremental UI updates.
 pub fn get_segments_after_id(conn: &Connection, job_id: &str, after_id: i64) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
-        "SELECT id, job_id, idx, start, end, text, corrected_text, suspect
+        "SELECT id, job_id, idx, start, end, text, corrected_text, suspect, speaker
          FROM segments WHERE job_id = ?1 AND id > ?2 ORDER BY id",
     )?;
     let rows = stmt.query_map(params![job_id, after_id], |row| {
@@ -652,6 +807,7 @@ pub fn get_segments_after_id(conn: &Connection, job_id: &str, after_id: i64) -> 
             text: row.get(5)?,
             corrected_text: row.get(6)?,
             suspect: row.get::<_, i32>(7)? != 0,
+            speaker: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -659,7 +815,7 @@ pub fn get_segments_after_id(conn: &Connection, job_id: &str, after_id: i64) -> 
 
 pub fn search_segments_in_job(conn: &Connection, job_id: &str, query: &str) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
-        "SELECT s.id, s.job_id, s.idx, s.start, s.end, s.text, s.corrected_text, s.suspect
+        "SELECT s.id, s.job_id, s.idx, s.start, s.end, s.text, s.corrected_text, s.suspect, s.speaker
          FROM segments s
          JOIN segments_fts fts ON fts.rowid = s.id
          WHERE segments_fts MATCH ?1 AND s.job_id = ?2
@@ -675,6 +831,7 @@ pub fn search_segments_in_job(conn: &Connection, job_id: &str, query: &str) -> R
             text: row.get(5)?,
             corrected_text: row.get(6)?,
             suspect: row.get::<_, i32>(7)? != 0,
+            speaker: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -682,7 +839,7 @@ pub fn search_segments_in_job(conn: &Connection, job_id: &str, query: &str) -> R
 
 pub fn search_segments(conn: &Connection, query: &str) -> Result<Vec<Segment>> {
     let mut stmt = conn.prepare(
-        "SELECT s.id, s.job_id, s.idx, s.start, s.end, s.text, s.corrected_text, s.suspect
+        "SELECT s.id, s.job_id, s.idx, s.start, s.end, s.text, s.corrected_text, s.suspect, s.speaker
          FROM segments s
          JOIN segments_fts fts ON fts.rowid = s.id
          WHERE segments_fts MATCH ?1
@@ -698,6 +855,7 @@ pub fn search_segments(conn: &Connection, query: &str) -> Result<Vec<Segment>> {
             text: row.get(5)?,
             corrected_text: row.get(6)?,
             suspect: row.get::<_, i32>(7)? != 0,
+            speaker: row.get(8)?,
         })
     })?;
     rows.collect()
@@ -895,8 +1053,63 @@ mod tests {
     fn seg(job: &str, start: f64, text: &str) -> Segment {
         Segment {
             id: 0, job_id: job.into(), idx: 0, // idx from the worker is ignored on append
-            start, end: start + 1.0, text: text.into(), corrected_text: None, suspect: false,
+            start, end: start + 1.0, text: text.into(), corrected_text: None, suspect: false, speaker: None,
         }
+    }
+
+    #[test]
+    fn test_speaker_label() {
+        let turns = vec![(0.0, 10.0, 0), (10.0, 14.0, 1), (14.0, 30.0, 0)];
+        assert_eq!(speaker_label(1.0, 8.0, &turns).as_deref(), Some("s1"));
+        assert_eq!(speaker_label(11.0, 13.0, &turns).as_deref(), Some("s2"));
+        // a question and its answer in one segment: both speakers, the longer one first
+        assert_eq!(speaker_label(8.0, 20.0, &turns).as_deref(), Some("s1+s2"));
+        // 0.3 s of the other speaker at the edge is jitter, not a second speaker
+        assert_eq!(speaker_label(0.0, 10.3, &turns).as_deref(), Some("s1"));
+        assert_eq!(speaker_label(40.0, 45.0, &turns), None);
+    }
+
+    #[test]
+    fn test_apply_speaker_labels_skips_mic_and_is_repeatable() {
+        let db = setup();
+        insert_project(&db, &make_project("p-1")).unwrap();
+        insert_job(&db, &make_job("j-1", "p-1")).unwrap();
+        let mic = Segment { speaker: Some("me".into()), ..seg("j-1", 3.0, "mic line") };
+        append_segments(&db, &[seg("j-1", 0.0, "a"), seg("j-1", 12.0, "b"), mic]).unwrap();
+        replace_speaker_turns(&db, "j-1", &[(0.0, 10.0, 0), (10.0, 20.0, 1)]).unwrap();
+        assert_eq!(apply_speaker_labels(&db, "j-1").unwrap(), 2);
+        assert_eq!(apply_speaker_labels(&db, "j-1").unwrap(), 2);
+        let all = get_segments(&db, "j-1").unwrap();
+        let by = |t: &str| all.iter().find(|s| s.text == t).unwrap().speaker.clone();
+        assert_eq!(by("a").as_deref(), Some("s1"));
+        assert_eq!(by("b").as_deref(), Some("s2"));
+        assert_eq!(by("mic line").as_deref(), Some("me"));
+    }
+
+    #[test]
+    fn test_echo_detection() {
+        let sys = vec![(10.0, 14.0, "วันนี้เรามาคุยเรื่องโปรเจกต์ใหม่กัน".to_string())];
+        assert!(is_echo((10.2, 13.8, "วันนี้เรามาคุยเรื่องโปรเจกต์ใหม่"), &sys), "same words, same time");
+        assert!(!is_echo((10.2, 13.8, "ผมเห็นด้วยครับ ขอบคุณมาก"), &sys), "different words");
+        assert!(!is_echo((30.0, 33.0, "วันนี้เรามาคุยเรื่องโปรเจกต์ใหม่กัน"), &sys), "same words, other time");
+    }
+
+    #[test]
+    fn test_finalize_mic_segments_drops_echo_and_renumbers() {
+        let db = setup();
+        insert_project(&db, &make_project("p-1")).unwrap();
+        insert_job(&db, &make_job("j-1", "p-1")).unwrap();
+        let mic = |start: f64, text: &str| Segment { speaker: Some("me".into()), ..seg("j-1", start, text) };
+        append_segments(&db, &[seg("j-1", 0.0, "สวัสดีทุกคนครับวันนี้มาประชุมกัน"), seg("j-1", 10.0, "ต่อไปคือเรื่องงบประมาณ")]).unwrap();
+        append_segments(&db, &[mic(0.1, "สวัสดีทุกคนครับวันนี้มาประชุมกัน"), mic(5.0, "ผมมีคำถามหนึ่งข้อ")]).unwrap();
+        let dropped = finalize_mic_segments(&db, "j-1").unwrap();
+        assert_eq!(dropped, 1);
+        let all = get_segments(&db, "j-1").unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.iter().map(|s| s.idx).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(all[1].speaker.as_deref(), Some("me"), "mic line sits between the two system lines");
+        delete_mic_segments(&db, "j-1").unwrap();
+        assert_eq!(get_segments(&db, "j-1").unwrap().len(), 2);
     }
 
     #[test]
@@ -1066,6 +1279,7 @@ mod tests {
             text: "สวัสดีครับ".into(),
             corrected_text: None,
             suspect: false,
+            speaker: None,
         };
         insert_segment(&db, &seg).unwrap();
         let segs = get_segments(&db, "job-1").unwrap();
@@ -1086,6 +1300,7 @@ mod tests {
             text: "raw text".into(),
             corrected_text: None,
             suspect: false,
+            speaker: None,
         };
         insert_segment(&db, &seg).unwrap();
         let segs = get_segments(&db, "job-1").unwrap();

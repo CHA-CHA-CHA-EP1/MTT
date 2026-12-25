@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS refine_segments (
     suspect INTEGER NOT NULL DEFAULT 0
 );
 
+-- Speaker turns from diarization of the captured audio. Kept apart from `segments` so labels
+-- can be (re)applied whenever the transcript changes (live draft, refine, retranscribe).
+CREATE TABLE IF NOT EXISTS speaker_turns (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id  TEXT    NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    start   REAL    NOT NULL,
+    end     REAL    NOT NULL,
+    speaker INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS segments (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id         TEXT    NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -66,7 +76,8 @@ CREATE TABLE IF NOT EXISTS segments (
     text           TEXT    NOT NULL,
     corrected_text TEXT,
     corrected_by   TEXT,
-    suspect        INTEGER NOT NULL DEFAULT 0
+    suspect        INTEGER NOT NULL DEFAULT 0,
+    speaker        TEXT
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(

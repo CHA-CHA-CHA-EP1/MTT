@@ -15,19 +15,19 @@ if #available(macOS 13.0, *) {
             case .listWindows:
                 await listWindows()
 
-            case .start(let id, let windowId, let chunkDuration, let outputDir, let includeMic, let micDeviceLabel, let source):
+            case .start(let id, let windowId, let chunkDuration, let outputDir, let includeMic, let micDeviceUid, let source):
                 let rec = Recorder()
                 recorder = rec
                 startTask = Task {
                     if source == "mic" {
                         await rec.startMicOnly(
                             jobId: id, chunkDuration: chunkDuration,
-                            outputDir: outputDir, micDeviceLabel: micDeviceLabel)
+                            outputDir: outputDir, micDeviceUid: micDeviceUid)
                     } else {
                         await rec.start(
                             jobId: id, windowId: windowId,
                             chunkDuration: chunkDuration, outputDir: outputDir,
-                            includeMic: includeMic, micDeviceLabel: micDeviceLabel)
+                            includeMic: includeMic, micDeviceUid: micDeviceUid)
                     }
                 }
 
@@ -36,6 +36,14 @@ if #available(macOS 13.0, *) {
                     emitScreenshot(path: path)
                 } else {
                     emitError(id: "", message: "Failed to capture screenshot for window \(windowId)")
+                }
+
+            case .listAudioInputs:
+                emitAudioInputs(audioInputDevices())
+
+            case .setMicDevice(let uid):
+                if let rec = recorder {
+                    await rec.setMicDevice(uid: uid)
                 }
 
             case .toggleMic(let enabled):

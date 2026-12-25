@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { recordingMic } from "./micState";
 import { startRecording, stopRecording, VOICE_ONLY_WINDOW, type WindowInfo, type MicOptions } from "@/lib/tauri";
 import { useWhisperStore } from "@/lib/whisperConfig";
 import { useRecordingStore } from "./recordingStore";
@@ -48,7 +49,7 @@ export function useRecording(spaceId: string | undefined, onJobCreated: (jobId: 
     return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
   }, [state.jobId]);
 
-  const start = async (window: WindowInfo, micOptions: MicOptions = { enabled: true, deviceLabel: "" }) => {
+  const start = async (window: WindowInfo, micOptions: MicOptions = { enabled: true, deviceUid: "" }) => {
     if (!spaceId) return;
     try {
       const voiceOnly = window.id === VOICE_ONLY_WINDOW.id;
@@ -57,9 +58,12 @@ export function useRecording(spaceId: string | undefined, onJobCreated: (jobId: 
         // Voice recordings have no window title, so make each name unique with the start time.
         voiceOnly ? `${window.title} · ${new Date().toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : window.title,
         whisperModel,
-        voiceOnly ? true : micOptions.enabled, micOptions.deviceLabel,
+        voiceOnly ? true : micOptions.enabled, micOptions.deviceUid,
         voiceOnly ? "mic" : "window",
       );
+      recordingMic.jobId = jobId;
+      recordingMic.enabled = voiceOnly ? true : micOptions.enabled;
+      recordingMic.uid = micOptions.deviceUid;
       setState({ jobId, elapsed: 0, windowId: window.id });
       setWindowId(window.id);
       onJobCreated(jobId);

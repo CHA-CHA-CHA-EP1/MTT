@@ -227,9 +227,14 @@ pub fn run() {
             commands::recording::stop_recording,
             commands::recording::capture_window_screenshot,
             commands::recording::toggle_mic,
+            commands::recording::list_audio_inputs,
+            commands::recording::set_mic_device,
             commands::recording::get_storage_info,
             commands::playback::get_playback_source,
             commands::playback::open_in_default_player,
+            commands::playback::reveal_in_finder,
+            commands::playback::mic_export_info,
+            commands::playback::export_mixed,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -255,11 +260,9 @@ fn recover_interrupted_recordings(db: &DbPool, job_ids: &[String], app: &tauri::
             let mp4 = recordings_base.join("recordings").join(job_id).join("recording.mp4");
             if mp4.exists() {
                 let path = mp4.to_string_lossy().into_owned();
-                let transcribe_path = mix_mic_if_available(&path);
-                let db_path = if !transcribe_path.is_empty() { &transcribe_path } else { &path };
                 if let Ok(conn) = db.get() {
-                    queries::update_job_file_path(&conn, job_id, db_path).ok();
-                    eprintln!("[recovery] job={job_id} SCRecordingOutput found → {db_path}");
+                    queries::update_job_file_path(&conn, job_id, &path).ok();
+                    eprintln!("[recovery] job={job_id} SCRecordingOutput found → {path}");
                 }
             } else {
                 eprintln!("[recovery] job={job_id} no chunks and no recording.mp4, nothing to recover");
@@ -267,11 +270,10 @@ fn recover_interrupted_recordings(db: &DbPool, job_ids: &[String], app: &tauri::
         } else {
             let recovered = concat_chunks(job_id, &chunks);
             if let Some(path) = recovered {
-                let transcribe_path = mix_mic_if_available(&path);
                 if let Ok(conn) = db.get() {
-                    queries::update_job_file_path(&conn, job_id, &transcribe_path).ok();
+                    queries::update_job_file_path(&conn, job_id, &path).ok();
                     queries::delete_recording_chunks(&conn, job_id).ok();
-                    eprintln!("[recovery] job={job_id} chunks recovered → {transcribe_path}");
+                    eprintln!("[recovery] job={job_id} chunks recovered → {path}");
                 }
             } else {
                 eprintln!("[recovery] job={job_id} chunk concat failed, will show as error");
@@ -390,6 +392,7 @@ fn handle_worker_message(
                         text: seg.text.clone(),
                         corrected_text: None,
                         suspect: seg.suspect,
+                        speaker: None,
                     }
                 }).collect();
                 queries::append_segments(&conn, &db_segs).ok();
@@ -403,6 +406,9 @@ fn handle_worker_message(
         OutgoingMessage::ChunkDone { .. } | OutgoingMessage::FlushDone { .. } => {
             // Consumed by LiveManager above.
         }
+        OutgoingMessage::Diarization { .. } => {
+            // Consumed by LiveManager above (ids carry the diar: prefix).
+        }
         OutgoingMessage::Correction { id, start_idx, texts } => {
             if let Ok(conn) = db.get() {
                 queries::update_segment_correction(&conn, id, *start_idx as i64, texts).ok();
@@ -413,6 +419,11 @@ fn handle_worker_message(
             eprintln!("[worker] Done id={id}");
             if let Ok(conn) = db.get() {
                 queries::update_job_status(&conn, id, "done").ok();
+                // Speaker turns usually arrive while the transcript is still being written, so
+                // the lines added since then are labelled now; tell the page to reload them.
+                if queries::apply_speaker_labels(&conn, id).unwrap_or(0) > 0 {
+                    app.emit("refine:applied", serde_json::json!({ "id": id })).ok();
+                }
             }
             app.emit("worker:done", serde_json::json!({ "id": id })).ok();
         }
@@ -432,43 +443,52 @@ fn handle_worker_message(
     }
 }
 
-/// Mix mic.caf (microphone) into the recording using ffmpeg amix.
-/// Returns the mixed file path, or the original if no mic file exists / mix fails.
-fn mix_mic_if_available(recording_path: &str) -> String {
-    if recording_path.is_empty() { return recording_path.to_owned(); }
+/// Build a copy of the recording with the microphone audible, for sharing: `recording_mixed.mp4`
+/// (original video stream-copied, system audio + mic mixed). `recording.mp4` is never touched and
+/// is what gets transcribed; the mic is transcribed on its own track. Slow on long recordings
+/// (the audio is re-encoded): only run it when the user asks to export. Returns the playback path on
+/// success; every failure leaves the original in place.
+pub(crate) fn build_mic_playback(recording_path: &str) -> Option<String> {
+    use crate::media::{mic_track, probe_duration, run_with_timeout};
+    use std::path::Path;
+    use std::time::Duration;
 
-    let recording = std::path::Path::new(recording_path);
-    let dir = match recording.parent() {
-        Some(d) => d,
-        None => return recording_path.to_owned(),
-    };
-    let mic_path = dir.join("mic.caf");
-    if !mic_path.exists() {
-        return recording_path.to_owned();
+    let recording = Path::new(recording_path);
+    let dir = recording.parent()?;
+    let (mic_path, offset) = mic_track(recording_path)?;
+    let rec_dur = probe_duration(recording).unwrap_or(0.0);
+    if rec_dur <= 0.0 || probe_duration(Path::new(&mic_path)).unwrap_or(0.0) <= 0.0 {
+        eprintln!("[recorder] playback mix skipped: unreadable durations");
+        return None;
     }
 
-    let mixed = dir.join("recording_mixed.mp4");
-    let ok = std::process::Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-i", recording_path,
-            "-i", mic_path.to_str().unwrap_or_default(),
-            "-filter_complex", "[1:a]apad[a1];[0:a][a1]amix=inputs=2:duration=first:normalize=0[aout]",
-            "-map", "0:v?",
-            "-map", "[aout]",
-            "-c:v", "copy",
-            mixed.to_str().unwrap_or_default(),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if ok {
-        eprintln!("[recorder] mic mixed → {}", mixed.display());
-        mixed.to_string_lossy().into_owned()
-    } else {
-        eprintln!("[recorder] mic mix failed, using original");
-        recording_path.to_owned()
+    // No apad: amix already treats an ended input as silence, and an endless apad stalled ffmpeg.
+    let ms = (offset * 1000.0).round() as u64;
+    let filter = format!(
+        "[1:a]aformat=channel_layouts=stereo,adelay={ms}|{ms}[mic];\
+         [0:a][mic]amix=inputs=2:duration=first:normalize=0:dropout_transition=0,alimiter=limit=0.95[aout]"
+    );
+    let tmp = dir.join("recording_mixed.tmp.mp4");
+    let out = dir.join("recording_mixed.mp4");
+    let mut cmd = std::process::Command::new(crate::media::find_tool("ffmpeg"));
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(recording)
+        .arg("-i").arg(&mic_path)
+        .args(["-filter_complex", &filter, "-map", "0:v?", "-map", "[aout]",
+               "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart"])
+        .arg(&tmp);
+    let timeout = Duration::from_secs(((rec_dur * 0.5) as u64).max(600));
+    match run_with_timeout(cmd, timeout).and_then(|_| {
+        std::fs::rename(&tmp, &out).map_err(|e| format!("rename failed: {e}"))
+    }) {
+        Ok(()) => {
+            eprintln!("[recorder] playback mixed (mic offset {offset:.2}s) → {}", out.display());
+            Some(out.to_string_lossy().into_owned())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("[recorder] playback mix failed ({e}), playing the original");
+            None
+        }
     }
 }
 
@@ -479,6 +499,9 @@ fn handle_recorder_event(
     ev: RecorderEvent,
 ) {
     match ev {
+        RecorderEvent::AudioInputs { devices } => {
+            app.emit("recorder:audio_inputs", &devices).ok();
+        }
         RecorderEvent::Windows { windows } => {
             app.emit("recorder:windows", &windows).ok();
         }
@@ -493,6 +516,7 @@ fn handle_recorder_event(
                     text,
                     corrected_text: None,
                     suspect: false,
+                    speaker: None,
                 }).ok();
             }
             app.emit("worker:chunk", serde_json::json!({ "id": id })).ok();
@@ -526,14 +550,9 @@ fn handle_recorder_event(
                 concat_chunks(&id, &chunks).unwrap_or_default()
             };
 
-            // Mix microphone audio into the recording if mic.caf was captured.
-            // This gives Whisper both system audio (participants) and mic (us) in one pass.
-            let transcribe_path = mix_mic_if_available(&final_path);
-
             if let Ok(conn) = db.get() {
-                let db_path = if !transcribe_path.is_empty() { &transcribe_path } else { &final_path };
-                if !db_path.is_empty() {
-                    queries::update_job_file_path(&conn, &id, db_path).ok();
+                if !final_path.is_empty() {
+                    queries::update_job_file_path(&conn, &id, &final_path).ok();
                 }
                 if duration > 0.0 {
                     queries::update_job_duration(&conn, &id, duration).ok();
@@ -541,10 +560,9 @@ fn handle_recorder_event(
                 queries::update_job_status(&conn, &id, "pending").ok();
             }
 
-            let event_path = if !transcribe_path.is_empty() { &transcribe_path } else { &final_path };
             app.emit("recorder:stopped", serde_json::json!({
                 "id": id,
-                "file_path": event_path,
+                "file_path": final_path,
                 "duration": duration,
             })).ok();
             // After "stopped" (UI: pending): if live is on it takes over (running → done).
@@ -567,5 +585,75 @@ fn handle_recorder_event(
                 "id": id, "system_level": system_level, "mic_level": mic_level
             })).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::build_mic_playback;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    fn ffmpeg_ok() -> bool {
+        Command::new(crate::media::find_tool("ffmpeg")).arg("-version").output().is_ok()
+    }
+
+    fn run(args: &[&str]) {
+        let st = Command::new(crate::media::find_tool("ffmpeg"))
+            .args(["-nostdin", "-v", "error", "-y"]).args(args)
+            .stdin(Stdio::null()).status().expect("ffmpeg");
+        assert!(st.success(), "ffmpeg {args:?} failed");
+    }
+
+    fn streams_and_duration(p: &Path) -> (usize, f64) {
+        let out = Command::new(crate::media::find_tool("ffprobe"))
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]).arg(p)
+            .output().unwrap();
+        let n = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+        (n, crate::media::probe_duration(p).unwrap_or(0.0))
+    }
+
+    /// Mic joins late (mic.json says 3 s in): the playback copy keeps video + exactly one audio stream
+    /// as long as the recording, the original is untouched, and the transcriber still gets the
+    /// original (system audio only) while the mic is found as its own track.
+    #[test]
+    fn mixes_mic_without_touching_the_original() {
+        if !ffmpeg_ok() { return; }
+        let dir = std::env::temp_dir().join(format!("mtt-mix-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("recording.mp4");
+        run(&["-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=6",
+              "-f", "lavfi", "-i", "sine=frequency=300:duration=6",
+              "-c:v", "libx264", "-c:a", "aac", "-shortest", rec.to_str().unwrap()]);
+        run(&["-f", "lavfi", "-i", "sine=frequency=880:duration=2", "-ac", "1", "-ar", "48000",
+              dir.join("mic.caf").to_str().unwrap()]);
+        std::fs::write(dir.join("mic.json"), r#"{"start_offset": 3.0}"#).unwrap();
+        let before = std::fs::metadata(&rec).unwrap().len();
+
+        let playback = build_mic_playback(rec.to_str().unwrap()).expect("mix should succeed");
+
+        assert_eq!(std::fs::metadata(&rec).unwrap().len(), before, "original must not change");
+        assert!(playback.ends_with("recording_mixed.mp4"), "got {playback}");
+        let (n, d) = streams_and_duration(Path::new(&playback));
+        assert_eq!(n, 2, "playback copy keeps video + one audio stream");
+        assert!((d - 6.0).abs() < 0.3, "mixed copy should be as long as the recording, got {d}");
+        assert!(!dir.join("recording_mixed.tmp.mp4").exists());
+        assert!(crate::media::transcribe_source(&playback).ends_with("recording.mp4"), "mixed copy maps back to the original");
+        let (mic, off) = crate::media::mic_track(&playback).expect("mic track");
+        assert!(mic.ends_with("mic.caf") && (off - 3.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_mic_file_means_original() {
+        let dir = std::env::temp_dir().join(format!("mtt-mix-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("recording.mp4");
+        std::fs::write(&rec, b"x").unwrap();
+        assert!(build_mic_playback(rec.to_str().unwrap()).is_none());
+        assert!(crate::media::mic_track(rec.to_str().unwrap()).is_none());
+        assert_eq!(crate::media::transcribe_source(rec.to_str().unwrap()), rec.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

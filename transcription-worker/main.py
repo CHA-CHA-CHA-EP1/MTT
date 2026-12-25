@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 from corrector import Corrector
 from protocol import (
     CancelMessage,
+    DiarizeFileMessage,
     ErrorMessage,
     FlushMessage,
     IncomingMessage,
@@ -21,6 +22,7 @@ from protocol import (
     ReadyMessage,
     TranscribeFileMessage,
 )
+from diarizer import diarize_file
 from transcriber import StreamState, flush_stream, transcribe_file, transcribe_stream_chunk
 
 _adapter: TypeAdapter[Any] = TypeAdapter(IncomingMessage)
@@ -174,6 +176,19 @@ def main() -> None:
                 active_jobs.pop(jid, None)
 
             t = threading.Thread(target=run, daemon=True)
+            t.start()
+            active_threads.append(t)
+
+        elif isinstance(msg, DiarizeFileMessage):
+            cancel_event = threading.Event()
+            active_jobs[msg.id] = cancel_event
+
+            def run_diar(jid=msg.id, fp=msg.file, ce=cancel_event) -> None:
+                for out in diarize_file(fp, jid, ce):
+                    _emit(out)
+                active_jobs.pop(jid, None)
+
+            t = threading.Thread(target=run_diar, daemon=True)
             t.start()
             active_threads.append(t)
 

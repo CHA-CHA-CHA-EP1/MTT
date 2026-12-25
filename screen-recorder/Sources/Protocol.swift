@@ -10,10 +10,12 @@ struct WindowInfo: Codable {
 
 enum IncomingMessage: Decodable {
     case listWindows
-    case start(id: String, windowId: UInt32, chunkDuration: Int, outputDir: String, includeMic: Bool, micDeviceLabel: String, source: String)
+    case start(id: String, windowId: UInt32, chunkDuration: Int, outputDir: String, includeMic: Bool, micDeviceUid: String, source: String)
     case stop(id: String)
     case screenshot(windowId: UInt32)
     case toggleMic(enabled: Bool)
+    case listAudioInputs
+    case setMicDevice(uid: String)
 
     private enum CodingKeys: String, CodingKey {
         case type, id
@@ -21,7 +23,8 @@ enum IncomingMessage: Decodable {
         case chunkDuration = "chunk_duration"
         case outputDir = "output_dir"
         case includeMic = "include_mic"
-        case micDeviceLabel = "mic_device_label"
+        case micDeviceUid = "mic_device_uid"
+        case uid
         case toggleMic = "toggle_mic"
         case source
         case enabled
@@ -39,13 +42,17 @@ enum IncomingMessage: Decodable {
                 chunkDuration: try c.decode(Int.self, forKey: .chunkDuration),
                 outputDir: try c.decode(String.self, forKey: .outputDir),
                 includeMic: (try? c.decode(Bool.self, forKey: .includeMic)) ?? true,
-                micDeviceLabel: (try? c.decode(String.self, forKey: .micDeviceLabel)) ?? "",
+                micDeviceUid: (try? c.decode(String.self, forKey: .micDeviceUid)) ?? "",
                 source: (try? c.decode(String.self, forKey: .source)) ?? "window"
             )
         case "stop":
             self = .stop(id: try c.decode(String.self, forKey: .id))
         case "screenshot":
             self = .screenshot(windowId: try c.decode(UInt32.self, forKey: .windowId))
+        case "list_audio_inputs":
+            self = .listAudioInputs
+        case "set_mic_device":
+            self = .setMicDevice(uid: try c.decode(String.self, forKey: .uid))
         case "toggle_mic":
             self = .toggleMic(enabled: try c.decode(Bool.self, forKey: .enabled))
         case let t:
@@ -94,4 +101,9 @@ func emitAudioLevel(id: String, systemLevel: Float, micLevel: Float) {
 
 func emitWindowThumbnail(id: UInt32, path: String) {
     emit(["type": "window_thumbnail", "id": id, "path": path])
+}
+
+func emitAudioInputs(_ devices: [AudioInputInfo]) {
+    let arr = devices.map { ["uid": $0.uid, "name": $0.name, "is_default": $0.isDefault] as [String: Any] }
+    emit(["type": "audio_inputs", "devices": arr])
 }

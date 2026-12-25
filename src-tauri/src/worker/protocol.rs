@@ -17,6 +17,8 @@ pub enum IncomingMessage {
         #[serde(default = "default_engine")]
         engine: String,
     },
+    /// Who speaks when in the captured audio of a recording (speaker turns, no names).
+    DiarizeFile { id: String, file: String },
     Cancel { id: String },
     /// End of a live recording: transcribe audio still held back for stitching.
     Flush { id: String },
@@ -32,6 +34,14 @@ pub struct Segment {
     pub suspect: bool,
 }
 
+/// One stretch of speech by one speaker. `speaker` is a 0-based index, stable within a recording.
+#[derive(Debug, Deserialize, Clone)]
+pub struct SpeakerTurn {
+    pub start: f64,
+    pub end: f64,
+    pub speaker: i64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutgoingMessage {
@@ -39,6 +49,7 @@ pub enum OutgoingMessage {
     Total { id: String, count: u32 },
     Chunk { id: String, index: u32, base_idx: u32, segments: Vec<Segment> },
     Correction { id: String, start_idx: u32, texts: Vec<String> },
+    Diarization { id: String, turns: Vec<SpeakerTurn> },
     Done { id: String },
     /// A live chunk finished (distinct from `Done`, which ends a whole job).
     ChunkDone { id: String },

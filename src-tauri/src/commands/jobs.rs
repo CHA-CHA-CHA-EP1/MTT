@@ -81,9 +81,17 @@ pub fn retranscribe_job(
             rusqlite::params![id],
         )?;
     }
+    {
+        let conn = state.db.get()?;
+        queries::delete_speaker_turns(&conn, &id)?;
+    }
+    state.worker.send(&crate::live::diarize_request(&id, &file_path))?;
+    if let Some(req) = crate::live::mic_transcribe_request(&id, &file_path, &language) {
+        state.worker.send(&req)?;
+    }
     state.worker.send(&IncomingMessage::TranscribeFile {
         id,
-        file: file_path,
+        file: crate::media::transcribe_source(&file_path),
         mode: "offline".into(),
         language,
         chunk_offset_secs: None,

@@ -37,6 +37,32 @@ const MAX_TIMEOUTS: u8 = 2;
 const REFINE_SLACK_MS: u64 = 5 * 60_000;
 /// Prefix of the synthetic worker job id used for a refine pass.
 pub const REFINE_PREFIX: &str = "refine:";
+/// Synthetic worker job id for transcribing the microphone track of a job.
+pub const MIC_PREFIX: &str = "mic:";
+/// Synthetic worker job id for diarizing the captured audio of a job.
+pub const DIAR_PREFIX: &str = "diar:";
+
+/// The worker request that works out who speaks when in a job's captured audio.
+pub fn diarize_request(job_id: &str, file_path: &str) -> IncomingMessage {
+    IncomingMessage::DiarizeFile {
+        id: format!("{DIAR_PREFIX}{job_id}"),
+        file: crate::media::transcribe_source(file_path),
+    }
+}
+
+/// The worker request that transcribes the separately recorded microphone of a job, timestamps
+/// already shifted to the recording's timeline. None when the job has no mic track.
+pub fn mic_transcribe_request(job_id: &str, file_path: &str, language: &str) -> Option<IncomingMessage> {
+    let (mic, offset) = crate::media::mic_track(file_path)?;
+    Some(IncomingMessage::TranscribeFile {
+        id: format!("{MIC_PREFIX}{job_id}"),
+        file: mic,
+        mode: "offline".into(),
+        language: language.to_string(),
+        chunk_offset_secs: Some(offset),
+        engine: "pathumma".into(),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
@@ -586,6 +612,31 @@ impl LiveManager {
     /// Feed a worker message. Returns true if it was consumed (the caller must not also
     /// treat it as a regular job message).
     pub fn on_worker_message(&self, msg: &OutgoingMessage) -> bool {
+        // Speaker turns of the captured audio: labels the segments (s1, s2, …).
+        let diar_job = match msg {
+            OutgoingMessage::Diarization { id, .. }
+            | OutgoingMessage::Done { id }
+            | OutgoingMessage::Error { id, .. }
+            | OutgoingMessage::Cancelled { id } => id.strip_prefix(DIAR_PREFIX),
+            _ => None,
+        };
+        if let Some(job_id) = diar_job {
+            self.on_diar_message(job_id, msg);
+            return true;
+        }
+        // Microphone transcription: stored as speaker "me" next to the captured audio.
+        let mic_job = match msg {
+            OutgoingMessage::Total { id, .. }
+            | OutgoingMessage::Chunk { id, .. }
+            | OutgoingMessage::Done { id }
+            | OutgoingMessage::Error { id, .. }
+            | OutgoingMessage::Cancelled { id } => id.strip_prefix(MIC_PREFIX),
+            _ => None,
+        };
+        if let Some(job_id) = mic_job {
+            self.on_mic_message(job_id, msg);
+            return true;
+        }
         // Messages of a refine pass carry a synthetic job id.
         let refine_job = match msg {
             OutgoingMessage::Total { id, .. }
@@ -629,6 +680,64 @@ impl LiveManager {
         }
     }
 
+    fn on_diar_message(&self, job_id: &str, msg: &OutgoingMessage) {
+        match msg {
+            OutgoingMessage::Diarization { turns, .. } => {
+                let rows: Vec<(f64, f64, i64)> = turns.iter().map(|t| (t.start, t.end, t.speaker)).collect();
+                let labelled = self.db.get().ok().and_then(|c| {
+                    queries::replace_speaker_turns(&c, job_id, &rows).ok()?;
+                    queries::apply_speaker_labels(&c, job_id).ok()
+                });
+                eprintln!("[diar] job={job_id} turns={} labelled_segments={}", rows.len(), labelled.unwrap_or(0));
+                self.app.emit("refine:applied", serde_json::json!({ "id": job_id })).ok();
+            }
+            OutgoingMessage::Error { message, .. } => {
+                // Not fatal: the transcript simply has no speaker labels.
+                eprintln!("[diar] failed job={job_id}: {message}");
+            }
+            _ => {}
+        }
+    }
+
+    fn on_mic_message(&self, job_id: &str, msg: &OutgoingMessage) {
+        match msg {
+            OutgoingMessage::Chunk { segments, .. } => {
+                let rows: Vec<queries::Segment> = segments
+                    .iter()
+                    .filter(|s| !s.text.trim().is_empty())
+                    .map(|s| queries::Segment {
+                        id: 0,
+                        job_id: job_id.to_string(),
+                        idx: 0,
+                        start: s.start,
+                        end: s.end,
+                        text: s.text.clone(),
+                        corrected_text: None,
+                        suspect: s.suspect,
+                        speaker: Some("me".into()),
+                    })
+                    .collect();
+                if let Ok(conn) = self.db.get() {
+                    queries::append_segments(&conn, &rows).ok();
+                }
+            }
+            OutgoingMessage::Done { .. } | OutgoingMessage::Error { .. } | OutgoingMessage::Cancelled { .. } => {
+                if let OutgoingMessage::Error { message, .. } = msg {
+                    eprintln!("[mic] transcription failed job={job_id}: {message}");
+                }
+                let dropped = self
+                    .db
+                    .get()
+                    .ok()
+                    .and_then(|c| queries::finalize_mic_segments(&c, job_id).ok())
+                    .unwrap_or(0);
+                eprintln!("[mic] transcript ready job={job_id} (dropped {dropped} echo segments)");
+                self.app.emit("refine:applied", serde_json::json!({ "id": job_id })).ok();
+            }
+            _ => {}
+        }
+    }
+
     fn finish_refine(&self, job_id: &str, error: Option<String>) {
         self.with_core(|c, now| c.on_refine_finished(job_id, error, now));
     }
@@ -651,6 +760,10 @@ impl LiveManager {
                 match applied {
                     Ok((kept, inserted)) => {
                         eprintln!("[live] refine applied job={job_id} kept_edits={kept} segments={inserted}");
+                        // The refined transcript is new rows: put the speaker labels back on them.
+                        if let Ok(conn) = self.db.get() {
+                            queries::apply_speaker_labels(&conn, job_id).ok();
+                        }
                         self.app.emit("refine:applied", serde_json::json!({ "id": job_id })).ok();
                         self.finish_refine(job_id, None);
                     }
@@ -737,11 +850,26 @@ impl LiveManager {
                         .and_then(|c| queries::get_job(&c, &job_id).ok().flatten())
                         .map(|j| j.file_path)
                         .unwrap_or_default();
+                    let file = if file.is_empty() { file } else { crate::media::transcribe_source(&file) };
                     if file.is_empty() {
                         self.finish_refine(&job_id, Some("Recording file not found; kept the live transcript".into()));
                         continue;
                     }
                     self.clear_staging(&job_id);
+                    if let Ok(conn) = self.db.get() {
+                        queries::delete_speaker_turns(&conn, &job_id).ok();
+                    }
+                    if let Some(w) = self.worker.get() {
+                        w.send(&diarize_request(&job_id, &file)).ok();
+                    }
+                    if let Some(req) = mic_transcribe_request(&job_id, &file, &language) {
+                        if let Ok(conn) = self.db.get() {
+                            queries::delete_mic_segments(&conn, &job_id).ok();
+                        }
+                        if let Some(w) = self.worker.get() {
+                            w.send(&req).ok();
+                        }
+                    }
                     let ok = self
                         .worker
                         .get()

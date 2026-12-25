@@ -1,6 +1,6 @@
 import { memo, forwardRef, useCallback, useEffect, useRef, useState, useMemo } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Loader2, PanelRightClose, PanelRightOpen, Captions, CaptionsOff, Pencil, ScrollText, Copy, Check, Sparkles, Wand2, MessageSquare, Search, X, Square, AlertCircle, RefreshCw, Mic, MicOff, Monitor, Play, NotebookPen } from "lucide-react";
+import { ArrowLeft, Loader2, PanelRightClose, PanelRightOpen, Captions, CaptionsOff, Pencil, ScrollText, Copy, Check, Sparkles, Wand2, MessageSquare, Search, X, Square, AlertCircle, RefreshCw, Mic, MicOff, Monitor, Play, NotebookPen, FolderOpen, Share } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useRecordingStore } from "@/modules/recording/recordingStore";
@@ -10,7 +10,9 @@ import { ThemeToggle } from "@/common/components/ThemeToggle";
 import { Player } from "./Player";
 import { DVRPlayer, DVRChunk } from "./DVRPlayer";
 import { cn, formatDuration } from "@/lib/utils";
-import { getJob, getAiConfig, updateSegment, searchSegmentsInJob, stopRecording, cancelJob, retranscribeJob, setLiveEnabled, toggleMic, captureWindowScreenshot, getPlaybackSource, playbackUrl, openInDefaultPlayer, Segment } from "@/lib/tauri";
+import { recordingMic } from "@/modules/recording/micState";
+import { useAudioInputs } from "@/modules/recording/useAudioInputs";
+import { getJob, getAiConfig, updateSegment, searchSegmentsInJob, stopRecording, cancelJob, retranscribeJob, speakerText, setLiveEnabled, toggleMic, setMicDevice, captureWindowScreenshot, getPlaybackSource, playbackUrl, openInDefaultPlayer, revealInFinder, micExportInfo, exportMixed, MicExportInfo, Segment } from "@/lib/tauri";
 import { ensureWorkerReady } from "@/lib/workerInit";
 import { useLiveStatus } from "./useLiveStatus";
 import { useWhisperStore } from "@/lib/whisperConfig";
@@ -38,6 +40,8 @@ interface SegmentItemProps {
   editText: string;
   saveError: string | null;
   isLiveRecording: boolean;
+  /** Some line in this transcript has a speaker: keep the text column aligned for the rest. */
+  hasSpeakers: boolean;
   onSeek: (time: number) => void;
   onStartEdit: (seg: Segment) => void;
   onSaveEdit: (id: number) => void;
@@ -47,7 +51,7 @@ interface SegmentItemProps {
 
 const SegmentItem = memo(
   forwardRef<HTMLLIElement, SegmentItemProps>(
-    ({ seg, isActive, isEditing, editText, saveError, isLiveRecording, onSeek, onStartEdit, onSaveEdit, onCancelEdit, onEditTextChange }, ref) => {
+    ({ seg, isActive, isEditing, editText, saveError, isLiveRecording, hasSpeakers, onSeek, onStartEdit, onSaveEdit, onCancelEdit, onEditTextChange }, ref) => {
       const displayText = seg.corrected_text ?? seg.text;
       return (
         <li
@@ -64,6 +68,22 @@ const SegmentItem = memo(
           >
             {formatDuration(seg.start)}
           </span>
+          {hasSpeakers && (
+            <span className="mt-0.5 w-24 shrink-0">
+              {speakerText(seg.speaker) && (
+                <span
+                  className={cn(
+                    "block h-fit truncate rounded px-1.5 text-center text-[10px] font-medium leading-5 tracking-wide",
+                    seg.speaker === "me" ? "bg-primary/15 uppercase text-primary" : "bg-muted text-muted-foreground",
+                    seg.speaker?.includes("+") && "ring-1 ring-inset ring-border"
+                  )}
+                  title={seg.speaker?.includes("+") ? "More than one person spoke in this line" : undefined}
+                >
+                  {speakerText(seg.speaker)}
+                </span>
+              )}
+            </span>
+          )}
 
           {isEditing ? (
             <div className="flex flex-1 flex-col gap-1.5">
@@ -128,7 +148,9 @@ const SegmentItem = memo(
     prev.seg.text === next.seg.text &&
     prev.seg.corrected_text === next.seg.corrected_text &&
     prev.seg.suspect === next.seg.suspect &&
+    prev.seg.speaker === next.seg.speaker &&
     prev.isActive === next.isActive &&
+    prev.hasSpeakers === next.hasSpeakers &&
     prev.isEditing === next.isEditing &&
     prev.editText === next.editText &&
     prev.saveError === next.saveError &&
@@ -162,12 +184,18 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
   // Long recordings are played through an HLS copy (see media.rs); keep the original path for fallbacks.
   const [mediaPath, setMediaPath] = useState<string | null>(null);
   const [preparingMedia, setPreparingMedia] = useState(false);
+  // Exporting a copy with the microphone mixed in (for sharing); only offered when there is mic audio.
+  const [micInfo, setMicInfo] = useState<MicExportInfo | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [noAudioNotice, setNoAudioNotice] = useState(false);
   const playbackKindRef = useRef<"file" | "hls">("file");
   const triedForceRef = useRef(false);
   const [title, setTitle] = useState("Transcript");
   const [isLiveRecording, setIsLiveRecording] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
+  const [micUid, setMicUid] = useState("");
+  const { devices: micDevices, refresh: refreshMicDevices } = useAudioInputs();
   const [micLevel, setMicLevel] = useState(0);
   const [systemLevel, setSystemLevel] = useState(0);
   const [isStopping, setIsStopping] = useState(false);
@@ -534,6 +562,21 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     }
   }, [jobId, isStopping]);
 
+  // Show the mic state the recording really started with (not an assumed "off").
+  useEffect(() => {
+    if (jobId && recordingMic.jobId === jobId) {
+      setMicEnabled(recordingMic.enabled);
+      setMicUid(recordingMic.uid);
+    }
+  }, [jobId]);
+
+  const handleChangeMicDevice = useCallback(async (uid: string) => {
+    if (!jobId) return;
+    setMicUid(uid);
+    recordingMic.uid = uid;
+    await setMicDevice(jobId, uid).catch(console.error);
+  }, [jobId]);
+
   const handleToggleMic = useCallback(async () => {
     if (!jobId) return;
     const next = !micEnabled;
@@ -601,8 +644,36 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasAiConfig]);
 
+  const hasSpeakers = useMemo(() => segments.some((s) => !!speakerText(s.speaker)), [segments]);
+
+  // Mic audio exists if the mic track is audible or any line was spoken through it.
+  const hasMeSegments = useMemo(() => segments.some((s) => s.speaker === "me"), [segments]);
+  useEffect(() => {
+    setMicInfo(null);
+    setExportError(null);
+    if (!mediaPath || isLiveRecording) return;
+    let cancelled = false;
+    micExportInfo(mediaPath).then((info) => { if (!cancelled) setMicInfo(info); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [mediaPath, isLiveRecording]);
+  const canExportMixed = !!micInfo?.has_mic && (micInfo.has_audio || hasMeSegments);
+  const handleExportMixed = useCallback(async () => {
+    if (!mediaPath || isExporting) return;
+    setIsExporting(true);
+    setExportError(null);
+    try {
+      const out = await exportMixed(mediaPath);
+      setMicInfo((m) => (m ? { ...m, exported: out } : m));
+      await revealInFinder(out);
+    } catch (e) {
+      setExportError(String(e));
+    } finally {
+      setIsExporting(false);
+    }
+  }, [mediaPath, isExporting]);
+
   const fullText = useMemo(
-    () => segments.map((s) => s.corrected_text ?? s.text).join(" "),
+    () => segments.map((s) => (speakerText(s.speaker) ? `[${speakerText(s.speaker)}] ` : "") + (s.corrected_text ?? s.text)).join(" "),
     [segments]
   );
 
@@ -622,7 +693,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
 
   const handleCopySrt = () => {
     const srt = segments
-      .map((s, i) => `${i + 1}\n${toSrtTime(s.start)} --> ${toSrtTime(s.end)}\n${s.corrected_text ?? s.text}`)
+      .map((s, i) => `${i + 1}\n${toSrtTime(s.start)} --> ${toSrtTime(s.end)}\n${speakerText(s.speaker) ? speakerText(s.speaker) + ": " : ""}${s.corrected_text ?? s.text}`)
       .join("\n\n");
     navigator.clipboard.writeText(srt);
     setCopiedSrt(true);
@@ -718,6 +789,35 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                 {isStopping ? "Stopping..." : `Stop ${formatDuration(recordingElapsed)}`}
               </button>
             </>
+          )}
+          {!isLiveRecording && mediaPath && (
+            <button
+              onClick={() => revealInFinder(mediaPath).catch(console.error)}
+              title="Show recording in Finder"
+              className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              Open folder
+            </button>
+          )}
+          {!isLiveRecording && mediaPath && micInfo?.has_mic && (
+            <button
+              onClick={handleExportMixed}
+              disabled={!canExportMixed || isExporting}
+              title={
+                exportError ? `Export failed: ${exportError}`
+                : !canExportMixed ? "No microphone audio in this recording"
+                : micInfo?.exported ? "Show the copy with your microphone mixed in"
+                : "Make a copy of the video with your microphone mixed in, to share"
+              }
+              className={cn(
+                "flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-accent disabled:opacity-40 disabled:hover:bg-transparent",
+                exportError ? "border-destructive/50 text-destructive" : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              {isExporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Share className="h-3.5 w-3.5" />}
+              {isExporting ? "Exporting…" : exportError ? "Export failed" : micInfo?.exported ? "Show export" : "Export with mic"}
+            </button>
           )}
           {!isLiveRecording && (live?.state === "finishing" || live?.state === "refining") && (
             <span className="text-xs text-muted-foreground">
@@ -903,6 +1003,19 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                     >
                       {micEnabled ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
                     </button>
+                    {micDevices.length > 1 && (
+                      <select
+                        value={micUid || (micDevices.find(d => d.is_default)?.uid ?? "")}
+                        onFocus={refreshMicDevices}
+                        onChange={e => handleChangeMicDevice(e.target.value)}
+                        title="Microphone"
+                        className="max-w-[9rem] truncate rounded border border-white/20 bg-black/40 px-1 py-0.5 text-[10px] text-white/80"
+                      >
+                        {micDevices.map(d => (
+                          <option key={d.uid} value={d.uid}>{d.name}</option>
+                        ))}
+                      </select>
+                    )}
                     <div className="flex h-1.5 w-24 items-center gap-px">
                       {Array.from({ length: 16 }, (_, i) => (
                         <div
@@ -1174,6 +1287,7 @@ export function TranscriptPage({ jobId: jobIdProp, panelOpen: panelOpenProp, onP
                       key={seg.id}
                       ref={i === activeIdx ? activeRef : null}
                       seg={seg}
+                      hasSpeakers={hasSpeakers}
                       isActive={i === activeIdx}
                       isEditing={editingSegId === seg.id}
                       editText={editingSegId === seg.id ? editText : ""}

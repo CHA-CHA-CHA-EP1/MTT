@@ -26,7 +26,7 @@ pub fn start_recording(
     window_title: String,
     whisper_model: String,
     include_mic: bool,
-    mic_device_label: String,
+    mic_device_uid: String,
     source: Option<String>,
 ) -> Result<String, AppError> {
     // "window" (screen + system audio, optional mic) or "mic" (voice only, no screen capture)
@@ -66,7 +66,7 @@ pub fn start_recording(
         chunk_duration: CHUNK_SECS,
         output_dir: output_dir.to_string_lossy().into_owned(),
         include_mic,
-        mic_device_label,
+        mic_device_uid,
         source,
     })?;
 
@@ -84,6 +84,23 @@ pub fn stop_recording(state: State<AppState>, id: String) -> Result<(), AppError
 pub fn capture_window_screenshot(state: State<AppState>, window_id: u32) -> Result<(), AppError> {
     let recorder = state.recorder.as_ref().ok_or_else(|| AppError::Other("screen recorder not available".into()))?;
     recorder.send(&RecorderCommand::Screenshot { window_id })?;
+    Ok(())
+}
+
+/// Asks the recorder for the connected microphones; the answer arrives as `recorder:audio_inputs`.
+#[tauri::command]
+pub fn list_audio_inputs(state: State<AppState>) -> Result<(), AppError> {
+    let recorder = state.recorder.as_ref().ok_or_else(|| AppError::Other("screen recorder not available".into()))?;
+    recorder.send(&RecorderCommand::ListAudioInputs)?;
+    Ok(())
+}
+
+/// Switch the microphone of the running recording (empty uid = system default).
+#[tauri::command]
+pub fn set_mic_device(state: State<AppState>, id: String, uid: String) -> Result<(), AppError> {
+    let recorder = state.recorder.as_ref().ok_or_else(|| AppError::Other("screen recorder not available".into()))?;
+    let _ = id; // reserved for future per-job targeting
+    recorder.send(&RecorderCommand::SetMicDevice { uid })?;
     Ok(())
 }
 
